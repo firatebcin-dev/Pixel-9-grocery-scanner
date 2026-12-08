@@ -27,6 +27,7 @@ import com.firat.groceryscanner.data.SupabaseBackend
 import com.firat.groceryscanner.data.SupabaseConfig
 import com.firat.groceryscanner.ui.ScannerScreen
 import com.firat.groceryscanner.ui.StockScreen
+import com.firat.groceryscanner.ui.StockViewModel
 import com.firat.groceryscanner.ui.StockViewModelFactory
 import com.firat.groceryscanner.ui.VoiceListener
 import com.firat.groceryscanner.ui.VoicePrompter
@@ -78,7 +79,7 @@ class MainActivity : ComponentActivity() {
                     val context = LocalContext.current
                     val voice = remember { VoicePrompter(context) }
                     val voiceListener = remember { VoiceListener(context) }
-                    val stockViewModel = viewModel(
+                    val stockViewModel: StockViewModel = viewModel(
                         factory = StockViewModelFactory(repository, voice, voiceListener),
                     )
                     var screen by remember { mutableStateOf(Screen.STOCK) }
