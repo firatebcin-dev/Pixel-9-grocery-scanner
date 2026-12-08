@@ -120,7 +120,7 @@ class MainActivity : ComponentActivity() {
 
                     // Keep the Stock ViewModel's list in step with loads.
                     LaunchedEffect(snapshot) {
-                        snapshot?.let { stockViewModel.setItems(it.activeItems) }
+                        snapshot?.let { stockViewModel.loadItems(it.activeItems) }
                     }
 
                     // M4 — on Stock, listen for "Start scanning" / use-up.
@@ -154,7 +154,7 @@ class MainActivity : ComponentActivity() {
                             repository = repository,
                             snapshot = snapshot!!,
                             onDone = { summary ->
-                                stockViewModel.setSessionSummary(summary.ifBlank { null })
+                                stockViewModel.showSessionSummary(summary.ifBlank { null })
                                 refreshKey++
                                 screen = Screen.STOCK
                             },
