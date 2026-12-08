@@ -40,6 +40,14 @@ class StockViewModel(
 
     var items by mutableStateOf<List<StockItem>>(emptyList())
         private set
+    /**
+     * M4 fix — true once the list has been loaded from a snapshot.
+     * MainActivity groups the list from [items] only after this is
+     * true; before that it groups from the snapshot, so the first
+     * frame still shows stock instead of flashing empty.
+     */
+    var itemsLoaded by mutableStateOf(false)
+        private set
     /** True while the command loop is armed and the mic may be open. */
     var listening by mutableStateOf(false)
         private set
@@ -75,6 +83,7 @@ class StockViewModel(
 
     fun loadItems(newItems: List<StockItem>) {
         items = newItems
+        itemsLoaded = true
     }
 
     fun showSessionSummary(summary: String?) {

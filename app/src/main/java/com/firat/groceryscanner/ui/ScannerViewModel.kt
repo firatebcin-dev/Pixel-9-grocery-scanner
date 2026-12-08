@@ -26,9 +26,13 @@ import kotlinx.coroutines.launch
  * Open Food Facts lookup running) → READING_EXPIRY ("Show me the
  * expiry date", ML Kit text recognition) → CONFIRMED (item saved,
  * shown on screen, spoken aloud) → READY again, immediately, with
- * no tap. If the date cannot be read confidently, READING_EXPIRY
- * hands over to LISTENING_FOR_DATE (voice fallback) instead of
- * CONFIRMED — see [enterListeningPhase].
+ * no tap. M4 fix: READING_EXPIRY now listens for the date by voice
+ * at the same time as the OCR is reading it, so Firat can say the
+ * date or say "estimate it" while the label is being read — whichever
+ * lands first (OCR read, spoken date, "estimate it") wins and saves
+ * the item. Only if nothing lands in the 12s OCR window does
+ * READING_EXPIRY hand over to LISTENING_FOR_DATE (voice fallback)
+ * instead of CONFIRMED — see [enterListeningPhase].
  *
  * Nothing here taps a camera button: the only inputs are a barcode
  * the [BarcodeAnalyzer] has already confirmed in two consecutive
@@ -102,6 +106,12 @@ class ScannerViewModel(
 
     private var pendingBarcode: String? = null
     private var expiryTimeoutJob: Job? = null
+    // M4 fix — the voice listen that runs alongside the OCR in
+    // READING_EXPIRY, so a spoken date or "estimate it" can win
+    // before the 12s OCR window ends. Separate from listenJob,
+    // which belongs to the LISTENING_FOR_DATE fallback phase.
+    private var expiryListenJob: Job? = null
+    private var expiryListenGeneration = 0
     private var listenJob: Job? = null
     private var listenTimeoutJob: Job? = null
     private var listenGeneration = 0
@@ -200,6 +210,12 @@ class ScannerViewModel(
      * phase starts. If no confident date arrives within
      * [EXPIRY_TIMEOUT_MS], the voice fallback takes over instead of
      * an immediate estimate.
+     *
+     * M4 fix — the voice listen starts at the same time as the OCR
+     * ([startExpiryListening]), instead of waiting for the 12s
+     * window to end first. Firat can say the date or say
+     * "estimate it" while the label is being read; whichever lands
+     * first — OCR read, spoken date, "estimate it" — wins.
      */
     private fun enterExpiryPhase(info: OpenFoodFactsClient.ProductInfo, barcode: String) {
         pendingProduct = info
@@ -208,13 +224,44 @@ class ScannerViewModel(
         lastCoachedAtMs = 0L
         coachIndex = 0
         phase = Phase.READING_EXPIRY
-        prompt = "Show me the expiry date"
+        prompt = "Show me the expiry date — or say it"
         lastActivityAtMs = System.currentTimeMillis()
-        voice.speak("Show me the expiry date.")
+        voice.speak("Show me the expiry date — or say the date, or say 'estimate it'.")
         expiryTimeoutJob?.cancel()
         expiryTimeoutJob = viewModelScope.launch {
             delay(EXPIRY_TIMEOUT_MS)
             if (phase == Phase.READING_EXPIRY) enterListeningPhase()
+        }
+        startExpiryListening()
+    }
+
+    /**
+     * M4 fix — listen for the date while the OCR is still trying to
+     * read it. Opens the mic a few seconds after the spoken prompt,
+     * so the recogniser never hears the phone's own voice. Silence
+     * just re-arms the listen while the OCR window is still open;
+     * the 12s timeout still moves to the voice fallback if nothing
+     * lands. A spoken date or "estimate it" is handled by
+     * [onSpokenDate], which saves the item straight away.
+     */
+    private fun startExpiryListening() {
+        if (phase != Phase.READING_EXPIRY) return
+        // No mic / no recogniser: OCR alone, and the fallback phase
+        // handles the no-mic case by estimating (see startListening).
+        if (!voiceListener.canListen()) return
+        val generation = ++expiryListenGeneration
+        expiryListenJob?.cancel()
+        expiryListenJob = viewModelScope.launch {
+            delay(LISTEN_START_DELAY_MS)
+            if (generation != expiryListenGeneration || phase != Phase.READING_EXPIRY) return@launch
+            voiceListener.listenOnce(
+                onResult = { text -> onSpokenDate(text) },
+                onNoResult = {
+                    if (generation == expiryListenGeneration && phase == Phase.READING_EXPIRY) {
+                        startExpiryListening()
+                    }
+                },
+            )
         }
     }
 
@@ -237,6 +284,11 @@ class ScannerViewModel(
      */
     private fun enterListeningPhase() {
         if (phase != Phase.READING_EXPIRY) return
+        // The OCR window is over: stop the concurrent listen — the
+        // fallback phase below starts its own — so the two never
+        // listen at the same time.
+        expiryListenGeneration++
+        expiryListenJob?.cancel()
         phase = Phase.LISTENING_FOR_DATE
         prompt = "Tell me the date — or say 'estimate it'"
         listenAttempts = 0
@@ -276,10 +328,15 @@ class ScannerViewModel(
         }
     }
 
-    /** One spoken utterance arrived. */
+    /**
+     * One spoken utterance arrived — from the concurrent listen in
+     * READING_EXPIRY or from the LISTENING_FOR_DATE fallback.
+     * A spoken date or "estimate it" saves the item straight away,
+     * whichever phase it came from.
+     */
     private fun onSpokenDate(text: String) {
         listenTimeoutJob?.cancel()
-        if (phase != Phase.LISTENING_FOR_DATE) return
+        if (phase != Phase.LISTENING_FOR_DATE && phase != Phase.READING_EXPIRY) return
         val info = pendingProduct ?: return
         val barcode = pendingBarcode ?: return
         if ("estimate" in text.lowercase()) {
@@ -291,8 +348,17 @@ class ScannerViewModel(
             saveItem(info, barcode, realDate = date)
             return
         }
-        // Heard something, but no date in it: ask once more, then
-        // estimate rather than looping forever.
+        // Heard something, but no date in it.
+        if (phase == Phase.READING_EXPIRY) {
+            // OCR is still running: say nothing and just keep
+            // listening — the phone's own coaching prompts can be
+            // misheard, so no "sorry" here. The 12s timeout still
+            // moves to the voice fallback if nothing lands.
+            startExpiryListening()
+            return
+        }
+        // LISTENING_FOR_DATE: ask once more, then estimate rather
+        // than looping forever.
         if (listenAttempts == 0) {
             listenAttempts = 1
             voice.speak("Sorry, I didn't catch that — tell me the date, or say 'estimate it'.")
@@ -322,7 +388,12 @@ class ScannerViewModel(
         barcode: String,
         realDate: LocalDate?,
     ) {
+        // OCR and voice now race in READING_EXPIRY: the loser must
+        // not save the item a second time.
+        if (phase == Phase.CONFIRMED) return
         expiryTimeoutJob?.cancel()
+        expiryListenGeneration++
+        expiryListenJob?.cancel()
         listenJob?.cancel()
         listenTimeoutJob?.cancel()
         val item = repository.addScannedItem(
@@ -449,6 +520,8 @@ class ScannerViewModel(
 
     private fun cancelPendingExpiryWork() {
         expiryTimeoutJob?.cancel()
+        expiryListenGeneration++
+        expiryListenJob?.cancel()
         listenJob?.cancel()
         listenTimeoutJob?.cancel()
         // Move the phase first: a late recogniser error callback then

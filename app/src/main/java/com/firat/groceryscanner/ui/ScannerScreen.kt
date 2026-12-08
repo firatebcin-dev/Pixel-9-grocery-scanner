@@ -274,7 +274,7 @@ fun ScannerScreen(
                 Text(
                     text = when (viewModel.phase) {
                         ScannerViewModel.Phase.LOOKING_UP -> "Looking that up…"
-                        ScannerViewModel.Phase.READING_EXPIRY -> "Show me the expiry date"
+                        ScannerViewModel.Phase.READING_EXPIRY -> "Show me the expiry date — or say it"
                         ScannerViewModel.Phase.LISTENING_FOR_DATE -> "Tell me the date — or say 'estimate it'"
                         ScannerViewModel.Phase.CONFIRMED -> "Saved — show me the next barcode"
                         ScannerViewModel.Phase.READY -> "Show me the barcode"
