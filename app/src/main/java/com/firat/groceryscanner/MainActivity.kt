@@ -161,7 +161,19 @@ class MainActivity : ComponentActivity() {
                             onBackToStock = { screen = Screen.STOCK },
                         )
                         else -> StockScreen(
-                            grouped = repository.groupByLocation(snapshot!!.activeItems),
+                            // M4 fix — group from the ViewModel's list,
+                            // not the snapshot: edits (save / delete /
+                            // use-up / correct) update viewModel.items
+                            // immediately, but the snapshot only reloads
+                            // after a scan session, so grouping from it
+                            // left edits invisible until the app was
+                            // closed and reopened. Before the first load
+                            // the snapshot is still the source, so the
+                            // first frame shows stock, not an empty list.
+                            grouped = repository.groupByLocation(
+                                if (stockViewModel.itemsLoaded) stockViewModel.items
+                                else snapshot!!.activeItems,
+                            ),
                             viewModel = stockViewModel,
                             rules = snapshot!!.rules,
                             micGranted = micGranted,
