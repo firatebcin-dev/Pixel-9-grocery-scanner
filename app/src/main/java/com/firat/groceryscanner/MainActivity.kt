@@ -1,8 +1,12 @@
 package com.firat.groceryscanner
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -12,12 +16,20 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.firat.groceryscanner.data.LocalScanStore
+import com.firat.groceryscanner.data.ScanHistory
+import com.firat.groceryscanner.data.StockOverrides
 import com.firat.groceryscanner.data.StockRepository
 import com.firat.groceryscanner.data.SupabaseBackend
 import com.firat.groceryscanner.data.SupabaseConfig
 import com.firat.groceryscanner.ui.ScannerScreen
 import com.firat.groceryscanner.ui.StockScreen
+import com.firat.groceryscanner.ui.StockViewModelFactory
+import com.firat.groceryscanner.ui.VoiceListener
+import com.firat.groceryscanner.ui.VoicePrompter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -32,6 +44,19 @@ import kotlinx.coroutines.withContext
  * Food Facts lookup, spoken confirmation, and the item saved to stock
  * with an estimated expiry. No camera button, no tap to capture.
  * The camera is only on while the scanner screen is open.
+ *
+ * Milestone M4 — Voice start/stop and editable stock.
+ * - The Stock screen listens for "Start scanning" and for use-up by
+ *   voice, through one shared [VoicePrompter] / [VoiceListener]
+ *   pair owned here (the scanner screen still creates its own pair
+ *   while scanning — the two never listen at the same time, because
+ *   only one screen is showing). Listening starts when the Stock
+ *   screen appears and the microphone is already granted (Firat
+ *   granted it in M3 for the voice fallback); it stops the moment
+ *   he leaves Stock, taps "tap to stop", or starts scanning. The
+ *   microphone is only ever open while the app is in the foreground.
+ * - The scanner's "Done scanning" (tap or voice) hands its session
+ *   summary back here, and Stock shows it once.
  */
 class MainActivity : ComponentActivity() {
 
@@ -39,14 +64,23 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val history = ScanHistory(applicationContext)
         val repository = StockRepository(
             context = applicationContext,
             backend = if (SupabaseConfig.isConfigured) SupabaseBackend() else null,
             localScanStore = LocalScanStore(applicationContext),
+            overrides = StockOverrides(applicationContext),
+            history = history,
         )
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
+                    val context = LocalContext.current
+                    val voice = remember { VoicePrompter(context) }
+                    val voiceListener = remember { VoiceListener(context) }
+                    val stockViewModel = viewModel(
+                        factory = StockViewModelFactory(repository, voice, voiceListener),
+                    )
                     var screen by remember { mutableStateOf(Screen.STOCK) }
                     var snapshot by remember { mutableStateOf<StockRepository.StockSnapshot?>(null) }
                     var error by remember { mutableStateOf<String?>(null) }
@@ -60,6 +94,56 @@ class MainActivity : ComponentActivity() {
                             null
                         }
                     }
+
+                    // M4 — microphone permission for the Stock screen's
+                    // voice commands. Granted in M3 for most installs;
+                    // if not, the "Speak" button asks for it.
+                    var micGranted by remember {
+                        mutableStateOf(
+                            ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.RECORD_AUDIO,
+                            ) == PackageManager.PERMISSION_GRANTED,
+                        )
+                    }
+                    val micLauncher = rememberLauncherForActivityResult(
+                        ActivityResultContracts.RequestPermission(),
+                    ) { granted ->
+                        micGranted = granted
+                    }
+                    // Keep the listener's flag in step with the
+                    // permission, so the Stock voice loop can start
+                    // on first composition without waiting for an
+                    // effect to run.
+                    voiceListener.micGranted = micGranted
+
+                    // Keep the Stock ViewModel's list in step with loads.
+                    LaunchedEffect(snapshot) {
+                        snapshot?.let { stockViewModel.setItems(it.activeItems) }
+                    }
+
+                    // M4 — on Stock, listen for "Start scanning" / use-up.
+                    // Stops when leaving Stock (scan screen owns the mic
+                    // from then on). If the mic was never granted, the
+                    // ViewModel says so and the Speak button asks first.
+                    LaunchedEffect(screen, micGranted) {
+                        if (screen == Screen.STOCK && micGranted) {
+                            stockViewModel.startListening { screen = Screen.SCAN }
+                        }
+                    }
+
+                    val startScanning: () -> Unit = {
+                        stockViewModel.stopListening()
+                        screen = Screen.SCAN
+                    }
+
+                    // M4 — the Speak button asks for the microphone
+                    // when it was never granted (the launcher lives
+                    // here so its result survives recomposition).
+                    val requestMic: () -> Unit = {
+                        micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+
                     when {
                         error != null -> androidx.compose.material3.Text(
                             "Could not load stock: $error",
@@ -68,7 +152,8 @@ class MainActivity : ComponentActivity() {
                         screen == Screen.SCAN -> ScannerScreen(
                             repository = repository,
                             snapshot = snapshot!!,
-                            onDone = {
+                            onDone = { summary ->
+                                stockViewModel.setSessionSummary(summary.ifBlank { null })
                                 refreshKey++
                                 screen = Screen.STOCK
                             },
@@ -76,7 +161,11 @@ class MainActivity : ComponentActivity() {
                         )
                         else -> StockScreen(
                             grouped = repository.groupByLocation(snapshot!!.activeItems),
-                            onStartScanning = { screen = Screen.SCAN },
+                            viewModel = stockViewModel,
+                            rules = snapshot!!.rules,
+                            micGranted = micGranted,
+                            onRequestMic = requestMic,
+                            onStartScanning = startScanning,
                         )
                     }
                 }
