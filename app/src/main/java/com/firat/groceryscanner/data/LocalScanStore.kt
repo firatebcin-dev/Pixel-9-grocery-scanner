@@ -38,6 +38,30 @@ class LocalScanStore(context: Context) {
             .apply()
     }
 
+    /**
+     * M4 — write an edit back to a scanned item (quantity, expiry,
+     * location, corrected name). No-op when the id is not a scanned
+     * item; migration items are edited via [StockOverrides] instead.
+     */
+    fun replace(item: StockItem) {
+        val items = load()
+        if (items.none { it.id == item.id }) return
+        val updated = items.map { if (it.id == item.id) item else it }
+        prefs.edit()
+            .putString(KEY_ITEMS, json.encodeToString(ListSerializer(StockItem.serializer()), updated))
+            .apply()
+    }
+
+    /** M4 — drop a scanned item that was deleted or used up entirely. */
+    fun remove(id: Long) {
+        val items = load()
+        if (items.none { it.id == id }) return
+        val updated = items.filterNot { it.id == id }
+        prefs.edit()
+            .putString(KEY_ITEMS, json.encodeToString(ListSerializer(StockItem.serializer()), updated))
+            .apply()
+    }
+
     companion object {
         private const val KEY_ITEMS = "scanned_items_json"
     }

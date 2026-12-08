@@ -1,0 +1,111 @@
+package com.firat.groceryscanner.data
+
+import android.content.Context
+import com.firat.groceryscanner.model.StockEvent
+import com.firat.groceryscanner.model.StockItem
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.Json
+
+/**
+ * M4 — on-device overrides for stock the user edits.
+ *
+ * Why this exists: the bundled stock comes from
+ * `assets/stock-and-rules.json`, a read-only file baked into the
+ * APK. It can never be rewritten on the phone, and until Supabase
+ * is connected (M5 scope, not M4) there is no backend to write to
+ * either. So edits do not rewrite the source — they are stored here,
+ * in SharedPreferences, and [StockRepository.load] applies them on
+ * top of whatever the source returned:
+ * - an edited item replaces its original by id,
+ * - a deleted / used-up item's id is recorded, and the original is
+ *   dropped from the active list (and moved to finished),
+ * - usage events (used all / used part / corrected / edited) are
+ *   appended here, newest last.
+ *
+ * Scanned items live in [LocalScanStore] instead; an edit to a
+ * scanned item is written back there by the repository, and also
+ * recorded here so the edit survives even if the scan store is
+ * rebuilt. The override is the single source of truth for "what
+ * did Firat change", which is also what a future Supabase sync
+ * would upload.
+ */
+class StockOverrides(context: Context) {
+    private val prefs = context.getSharedPreferences("stock_overrides", Context.MODE_PRIVATE)
+    private val json = Json { ignoreUnknownKeys = true }
+
+    /** Edited copies, keyed by item id. */
+    fun loadEdited(): Map<Long, StockItem> {
+        val raw = prefs.getString(KEY_EDITED, null) ?: return emptyMap()
+        return try {
+            json.decodeFromString(ListSerializer(StockItem.serializer()), raw)
+                .associateBy { it.id }
+        } catch (e: Exception) {
+            emptyMap()
+        }
+    }
+
+    fun saveEdited(item: StockItem) {
+        val all = loadEdited().toMutableMap()
+        all[item.id] = item
+        persistEdited(all.values.toList())
+    }
+
+    fun removeEdited(id: Long) {
+        val all = loadEdited().toMutableMap()
+        if (all.remove(id) == null) return
+        persistEdited(all.values.toList())
+    }
+
+    private fun persistEdited(items: List<StockItem>) {
+        prefs.edit()
+            .putString(
+                KEY_EDITED,
+                json.encodeToString(ListSerializer(StockItem.serializer()), items),
+            )
+            .apply()
+    }
+
+    /** Ids Firat deleted or used up entirely (dropped from active). */
+    fun loadFinishedIds(): Set<Long> {
+        return prefs.getStringSet(KEY_FINISHED, emptySet())?.mapNotNull { it.toLongOrNull() }
+            ?.toSet() ?: emptySet()
+    }
+
+    fun markFinished(id: Long) {
+        val ids = loadFinishedIds().toMutableSet()
+        ids += id
+        prefs.edit().putStringSet(KEY_FINISHED, ids.map { it.toString() }.toSet()).apply()
+    }
+
+    fun unmarkFinished(id: Long) {
+        val ids = loadFinishedIds().toMutableSet()
+        if (!ids.remove(id)) return
+        prefs.edit().putStringSet(KEY_FINISHED, ids.map { it.toString() }.toSet()).apply()
+    }
+
+    /** Usage / edit / correction events, oldest first. */
+    fun loadEvents(): List<StockEvent> {
+        val raw = prefs.getString(KEY_EVENTS, null) ?: return emptyList()
+        return try {
+            json.decodeFromString(ListSerializer(StockEvent.serializer()), raw)
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    fun addEvent(event: StockEvent) {
+        val all = loadEvents() + event
+        prefs.edit()
+            .putString(
+                KEY_EVENTS,
+                json.encodeToString(ListSerializer(StockEvent.serializer()), all),
+            )
+            .apply()
+    }
+
+    companion object {
+        private const val KEY_EDITED = "edited_items_json"
+        private const val KEY_FINISHED = "finished_ids"
+        private const val KEY_EVENTS = "stock_events_json"
+    }
+}

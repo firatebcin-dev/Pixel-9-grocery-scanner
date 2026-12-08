@@ -46,5 +46,27 @@ class ScanHistory(context: Context) {
         prefs.edit().putString(barcode, o.toString()).apply()
     }
 
+    /**
+     * M4 — correct the name / brand remembered for a barcode, keeping
+     * the category and pack size from the existing entry (a name
+     * correction is not a new product). The next scan of this barcode
+     * reads the corrected entry first — [ScannerViewModel.onBarcode]
+     * checks [lookup] before Open Food Facts — so the same product
+     * never comes back wrong twice. This is the M&S bread /
+     * Trader Joe's fix: correct once in Stock, never again.
+     */
+    fun correct(barcode: String, name: String, brand: String?) {
+        val existing = lookup(barcode)
+        remember(
+            barcode,
+            OpenFoodFactsClient.ProductInfo(
+                name = name,
+                brand = brand,
+                category = existing?.category,
+                packSize = existing?.packSize,
+            ),
+        )
+    }
+
     fun has(barcode: String): Boolean = prefs.contains(barcode)
 }

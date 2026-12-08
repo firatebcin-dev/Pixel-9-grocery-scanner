@@ -26,6 +26,8 @@ class StockRepository(
     private val context: Context,
     private val backend: SupabaseBackend? = null,
     private val localScanStore: LocalScanStore? = null,
+    private val overrides: StockOverrides? = null,
+    private val history: ScanHistory? = null,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -48,9 +50,27 @@ class StockRepository(
         }
         // M2: scanned items saved on-device join the active list.
         val scanned = localScanStore?.load().orEmpty()
-        return if (scanned.isEmpty()) base else base.copy(
+        val merged = if (scanned.isEmpty()) base else base.copy(
             activeItems = base.activeItems + scanned,
         )
+        // M4: apply Firat's edits on top. The bundled migration file
+        // is read-only, so edits live in StockOverrides and are
+        // applied here on every load — edited items replace their
+        // original by id, finished ids move to the finished list.
+        val edited = overrides?.loadEdited().orEmpty()
+        val finishedIds = overrides?.loadFinishedIds().orEmpty()
+        if (edited.isEmpty() && finishedIds.isEmpty()) return merged
+        val active = merged.activeItems.mapNotNull { item ->
+            when {
+                item.id in finishedIds -> null
+                else -> edited[item.id] ?: item
+            }
+        }
+        val finished = merged.activeItems
+            .filter { it.id in finishedIds }
+            .map { (edited[it.id] ?: it).copy(status = "finished", quantity = 0.0) } +
+            merged.finishedItems.map { edited[it.id] ?: it }
+        return merged.copy(activeItems = active, finishedItems = finished)
     }
 
     /** Reads the bundled migration export (assets copy of data/migration/). */
@@ -182,5 +202,85 @@ class StockRepository(
         )
         localScanStore?.add(item)
         return item
+    }
+
+    // ---- M4: editing, use-up, corrections ---------------------------------
+    //
+    // All three write through the same two places: the scanned-item
+    // store (when the item was scanned in the app) and the overrides
+    // store (which is how edits to bundled migration items persist,
+    // and the record a future Supabase sync would upload). Every
+    // change also logs a StockEvent, so "what happened to the milk"
+    // is answerable from the event log, not from memory.
+
+    /** Save an edited item (quantity / expiry / location / name). */
+    fun updateItem(item: StockItem): StockItem {
+        localScanStore?.replace(item)
+        overrides?.saveEdited(item)
+        overrides?.unmarkFinished(item.id)
+        return item
+    }
+
+    /**
+     * Use up part or all of an item. [remainingQuantity] is what is
+     * LEFT (0.0 = used all). Returns the updated item, or null when
+     * it is finished and leaves the active list. The caller speaks
+     * the confirmation; the event log records the detail.
+     */
+    fun useUpItem(item: StockItem, remainingQuantity: Double, detail: String): StockItem? {
+        return if (remainingQuantity <= 0.0) {
+            localScanStore?.remove(item.id)
+            overrides?.markFinished(item.id)
+            overrides?.removeEdited(item.id)
+            recordEvent("used_all", item.name, detail)
+            null
+        } else {
+            val updated = item.copy(quantity = remainingQuantity)
+            localScanStore?.replace(updated)
+            overrides?.saveEdited(updated)
+            recordEvent("used_partial", item.name, detail)
+            updated
+        }
+    }
+
+    /** Delete an item from active stock (kept in finished as history). */
+    fun deleteItem(item: StockItem) {
+        localScanStore?.remove(item.id)
+        overrides?.markFinished(item.id)
+        overrides?.removeEdited(item.id)
+        recordEvent("corrected", item.name, "removed from stock")
+    }
+
+    /**
+     * Correct a scanned product's name / brand. The correction is
+     * remembered per barcode in [ScanHistory], so the next scan of
+     * the same barcode comes back right, and the stock row itself
+     * is updated too. Items with no barcode can still be renamed;
+     * only the per-barcode memory is skipped.
+     */
+    fun correctProduct(item: StockItem, name: String, brand: String?): StockItem {
+        item.barcode?.let { history?.correct(it, name, brand) }
+        val updated = item.copy(name = name, brand = brand)
+        localScanStore?.replace(updated)
+        overrides?.saveEdited(updated)
+        recordEvent("corrected", item.name, "renamed to $name")
+        return updated
+    }
+
+    /** Usage / edit / correction events, oldest first. */
+    fun loadEvents(): List<com.firat.groceryscanner.model.StockEvent> =
+        overrides?.loadEvents().orEmpty()
+
+    private fun recordEvent(kind: String, itemName: String, detail: String?) {
+        val events = overrides?.loadEvents().orEmpty()
+        overrides?.addEvent(
+            com.firat.groceryscanner.model.StockEvent(
+                id = (events.maxOfOrNull { it.id } ?: 0L) + 1,
+                kind = kind,
+                itemName = itemName,
+                detail = detail,
+                createdAt = Instant.now().toString(),
+            ),
+        )
     }
 }
