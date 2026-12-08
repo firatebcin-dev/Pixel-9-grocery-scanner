@@ -11,8 +11,13 @@ import java.time.LocalDate
  *  2. Category default, if no rule exists.
  *
  * Category defaults (days): oils 365, bread 4, dairy 10,
- * fresh produce 7, staples 180, otherwise 30.
+ * fresh produce 7, staples 180, drinks 180, otherwise 30.
  * The result is ALWAYS flagged estimated — a real date clears the flag.
+ *
+ * Fix 2026-12-08 (Robinsons squash): "staples" and "drinks" are the
+ * coarse categories OpenFoodFactsClient returns, but neither string
+ * contains pasta/rice/etc. or drink/juice, so both fell through to
+ * the 30-day default. They now map explicitly to 180 days.
  */
 object ExpiryEstimator {
 
@@ -26,7 +31,9 @@ object ExpiryEstimator {
             "fruit" in c || "vegetable" in c || "salad" in c || "fresh" in c -> 7
             "frozen" in c -> 90
             "tinned" in c || "canned" in c || "pasta" in c || "rice" in c ||
-                "cereal" in c || "flour" in c -> 180
+                "cereal" in c || "flour" in c || "staples" in c -> 180
+            "drink" in c || "juice" in c || "soda" in c || "squash" in c ||
+                "cordial" in c -> 180
             else -> 30
         }
     }

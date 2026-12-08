@@ -6,6 +6,7 @@ import com.firat.groceryscanner.model.StockItem
 import kotlinx.serialization.json.Json
 import org.json.JSONObject
 import java.time.Instant
+import java.time.LocalDate
 
 /**
  * M1 repository: stock + rules, grouped by location for the main screen.
@@ -139,12 +140,15 @@ class StockRepository(
     }
 
     /**
-     * M2 — save a scanned product to stock.
+     * M2/M3 — save a scanned product to stock.
      *
-     * Location comes from [resolveLocation]; expiry is the v9
+     * Location comes from [resolveLocation]. Expiry: a real date
+     * ([realExpiryDate] — read by ML Kit OCR in M3, or spoken by
+     * Firat in the voice fallback) is saved as-is with
+     * expiryEstimated=false. With no real date, expiry is the v9
      * auto-estimate ([ExpiryEstimator] — rule first, then category
-     * default), always flagged ESTIMATED, because M3 (expiry-date
-     * reading) is not built yet. The item is persisted on-device via
+     * default, including the 180-day drinks fix), always flagged
+     * ESTIMATED. The item is persisted on-device via
      * [LocalScanStore] and merged into Stock on the next [load].
      * Quantity is 1; scanning the same barcode again after the
      * analyser cooldown saves another item (a second carton).
@@ -154,8 +158,14 @@ class StockRepository(
         barcode: String,
         rules: List<LocationRule>,
         existingItems: List<StockItem>,
+        realExpiryDate: LocalDate? = null,
     ): StockItem {
-        val estimated = ExpiryEstimator.estimate(info.category, info.name, rules)
+        val (expiryDate, expiryEstimated) = if (realExpiryDate != null) {
+            realExpiryDate.toString() to false
+        } else {
+            val estimated = ExpiryEstimator.estimate(info.category, info.name, rules)
+            estimated?.first?.toString() to true
+        }
         val item = StockItem(
             id = (existingItems.maxOfOrNull { it.id } ?: 0L) + 1,
             name = info.name,
@@ -163,8 +173,8 @@ class StockRepository(
             barcode = barcode,
             category = info.category,
             quantity = 1.0,
-            expiryDate = estimated?.first?.toString(),
-            expiryEstimated = true,
+            expiryDate = expiryDate,
+            expiryEstimated = expiryEstimated,
             location = resolveLocation(info.name, info.category, rules),
             dateAdded = Instant.now().toString(),
             pricePence = null,

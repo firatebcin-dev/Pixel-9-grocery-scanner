@@ -97,10 +97,15 @@ class OpenFoodFactsClient(
                 "yogurt" in haystack || "yoghurt" in haystack ||
                 "butter" in haystack || "cream" in haystack -> "dairy"
             "meat" in haystack || "fish" in haystack || "chicken" in haystack -> "meat"
+            // Drinks first: squash / fruit juice must NOT fall through to
+            // "fresh produce" (7 days). Robinsons squash was doing exactly
+            // that — "fruit" in its tags beat "drink" — giving 15 Dec 2026
+            // for a bottle scanned 8 Dec 2026. Drinks get 180 days.
+            "drink" in haystack || "juice" in haystack || "soda" in haystack ||
+                "squash" in haystack || "cordial" in haystack -> "drinks"
             "fruit" in haystack || "vegetable" in haystack || "salad" in haystack -> "fresh produce"
             "pasta" in haystack || "rice" in haystack || "cereal" in haystack ||
                 "canned" in haystack || "tinned" in haystack || "flour" in haystack -> "staples"
-            "drink" in haystack || "juice" in haystack || "soda" in haystack -> "drinks"
             else -> null
         }
     }
