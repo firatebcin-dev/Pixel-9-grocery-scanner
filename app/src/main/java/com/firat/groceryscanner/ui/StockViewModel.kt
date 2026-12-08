@@ -73,11 +73,11 @@ class StockViewModel(
     private var pendingAmountParsed: VoiceCommandParser.ParsedUseUp? = null
     private var onStartScanning: (() -> Unit)? = null
 
-    fun setItems(newItems: List<StockItem>) {
+    fun loadItems(newItems: List<StockItem>) {
         items = newItems
     }
 
-    fun setSessionSummary(summary: String?) {
+    fun showSessionSummary(summary: String?) {
         sessionSummary = summary
     }
 
