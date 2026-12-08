@@ -3,9 +3,11 @@ package com.firat.groceryscanner.ui
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
@@ -19,11 +21,19 @@ import com.firat.groceryscanner.model.StockItem
 /**
  * M1 main screen: real stock grouped by location, with expiry date and
  * an amber ESTIMATED badge where expiryEstimated is true (v9 behaviour).
- * This is the M1 proof — "the app opens to your real stock" — not the
- * hands-free scan flow (M2–M4). No camera, no voice in M1.
+ * This is the M1 proof — "the app opens to your real stock".
+ *
+ * M2: a Start scanning button opens the live hands-free camera. The
+ * stock list itself is unchanged — same items, same grouping, same
+ * ESTIMATED badge — plus anything scanned in M2, which joins the list
+ * as soon as it is saved.
  */
 @Composable
-fun StockScreen(grouped: Map<String, List<StockItem>>, modifier: Modifier = Modifier) {
+fun StockScreen(
+    grouped: Map<String, List<StockItem>>,
+    modifier: Modifier = Modifier,
+    onStartScanning: (() -> Unit)? = null,
+) {
     LazyColumn(modifier = modifier.padding(16.dp)) {
         item {
             Text(
@@ -32,10 +42,21 @@ fun StockScreen(grouped: Map<String, List<StockItem>>, modifier: Modifier = Modi
                 modifier = Modifier.padding(bottom = 4.dp),
             )
             Text(
-                "Stock — M1: opens to your real stock. Scanning comes in M2.",
+                "Stock — tap Start scanning and hold up a barcode; " +
+                    "the phone does the rest, no taps.",
                 style = MaterialTheme.typography.bodyMedium,
                 modifier = Modifier.padding(bottom = 16.dp),
             )
+            if (onStartScanning != null) {
+                Button(
+                    onClick = onStartScanning,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(56.dp),
+                ) {
+                    Text("Start scanning", style = MaterialTheme.typography.titleLarge)
+                }
+            }
         }
         grouped.forEach { (location, items) ->
             item {
