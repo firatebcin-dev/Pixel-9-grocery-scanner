@@ -2,10 +2,10 @@ package com.firat.groceryscanner.data
 
 import com.firat.groceryscanner.model.LocationRule
 import com.firat.groceryscanner.model.StockItem
-import io.github.jan-tennert.supabase.createSupabaseClient
-import io.github.jan-tennert.supabase.postgrest.Postgrest
-import io.github.jan-tennert.supabase.postgrest.from
-import io.github.jan-tennert.supabase.storage.Storage
+import io.github.jan.supabase.createSupabaseClient
+import io.github.jan.supabase.postgrest.Postgrest
+import io.github.jan.supabase.postgrest.from
+import io.github.jan.supabase.storage.Storage
 
 /**
  * Supabase backend layer — M1.
