@@ -6,35 +6,52 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.firat.groceryscanner.data.ExpiryDateParser
 import com.firat.groceryscanner.data.OpenFoodFactsClient
 import com.firat.groceryscanner.data.ScanHistory
 import com.firat.groceryscanner.data.StockRepository
 import com.firat.groceryscanner.model.LocationRule
 import com.firat.groceryscanner.model.StockItem
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * M2 — scan session state machine.
+ * M3 — scan session state machine.
  *
  * Phases: READY ("Show me the barcode") → LOOKING_UP (barcode read,
- * Open Food Facts lookup running) → CONFIRMED (item saved, shown on
- * screen, spoken aloud) → READY again, immediately, with no tap.
+ * Open Food Facts lookup running) → READING_EXPIRY ("Show me the
+ * expiry date", ML Kit text recognition) → CONFIRMED (item saved,
+ * shown on screen, spoken aloud) → READY again, immediately, with
+ * no tap. If the date cannot be read confidently, READING_EXPIRY
+ * hands over to LISTENING_FOR_DATE (voice fallback) instead of
+ * CONFIRMED — see [enterListeningPhase].
  *
- * Nothing here taps a camera button: the only input is a barcode the
- * [BarcodeAnalyzer] has already confirmed in two consecutive frames.
- * A barcode that fails lookup is spoken about once and then ignored
- * for a while, so a stubborn unreadable item cannot spam prompts.
- * Coaching prompts fire only after 8 seconds with no successful read.
+ * Nothing here taps a camera button: the only inputs are a barcode
+ * the [BarcodeAnalyzer] has already confirmed in two consecutive
+ * frames, a date the [ExpiryDateAnalyzer] has confirmed the same
+ * way, or one spoken utterance. A barcode that fails lookup is
+ * spoken about once and then ignored for a while, so a stubborn
+ * unreadable item cannot spam prompts. Coaching prompts fire only
+ * after a few seconds with no successful read.
+ *
+ * Trust rule (Scope p.5): a date is never saved unless it was read
+ * confidently, heard and parsed cleanly, or — failing both —
+ * explicitly estimated and flagged ESTIMATED. A low-confidence
+ * date is never saved silently.
  */
 class ScannerViewModel(
     private val repository: StockRepository,
     private val lookup: OpenFoodFactsClient,
     private val history: ScanHistory,
     private val voice: VoicePrompter,
+    private val voiceListener: VoiceListener,
 ) : ViewModel() {
 
-    enum class Phase { READY, LOOKING_UP, CONFIRMED }
+    enum class Phase { READY, LOOKING_UP, READING_EXPIRY, LISTENING_FOR_DATE, CONFIRMED }
 
     var phase by mutableStateOf(Phase.READY)
         private set
@@ -43,6 +60,9 @@ class ScannerViewModel(
     var lastItem by mutableStateOf<StockItem?>(null)
         private set
     var lastProduct by mutableStateOf<OpenFoodFactsClient.ProductInfo?>(null)
+        private set
+    /** The product whose expiry date is being read / listened for, if any. */
+    var pendingProduct by mutableStateOf<OpenFoodFactsClient.ProductInfo?>(null)
         private set
     var scannedCount by mutableStateOf(0)
         private set
@@ -57,6 +77,13 @@ class ScannerViewModel(
     private var coachIndex = 0
     private var lastFailedBarcode: String? = null
     private var lastFailedAtMs = 0L
+
+    private var pendingBarcode: String? = null
+    private var expiryTimeoutJob: Job? = null
+    private var listenJob: Job? = null
+    private var listenTimeoutJob: Job? = null
+    private var listenGeneration = 0
+    private var listenAttempts = 0
 
     fun startSession(rules: List<LocationRule>, existingItems: List<StockItem>) {
         this.rules = rules
@@ -86,24 +113,173 @@ class ScannerViewModel(
                 voice.speak("I couldn't look that one up. Try the next item.")
                 return@launch
             }
-            val item = repository.addScannedItem(
-                info = info,
-                barcode = barcode,
-                rules = rules,
-                existingItems = existingItems + savedThisSession,
+            enterExpiryPhase(info, barcode)
+        }
+    }
+
+    /**
+     * M3 — the date is read AFTER the barcode, hands-free. The
+     * screen switches its analyser to text recognition when this
+     * phase starts. If no confident date arrives within
+     * [EXPIRY_TIMEOUT_MS], the voice fallback takes over instead of
+     * an immediate estimate.
+     */
+    private fun enterExpiryPhase(info: OpenFoodFactsClient.ProductInfo, barcode: String) {
+        pendingProduct = info
+        pendingBarcode = barcode
+        coaching = null
+        lastCoachedAtMs = 0L
+        coachIndex = 0
+        phase = Phase.READING_EXPIRY
+        prompt = "Show me the expiry date"
+        lastActivityAtMs = System.currentTimeMillis()
+        voice.speak("Show me the expiry date.")
+        expiryTimeoutJob?.cancel()
+        expiryTimeoutJob = viewModelScope.launch {
+            delay(EXPIRY_TIMEOUT_MS)
+            if (phase == Phase.READING_EXPIRY) enterListeningPhase()
+        }
+    }
+
+    /** Called by the analyser with a date confirmed in two frames. */
+    fun onExpiryDate(date: LocalDate) {
+        if (phase != Phase.READING_EXPIRY) return
+        val info = pendingProduct ?: return
+        val barcode = pendingBarcode ?: return
+        expiryTimeoutJob?.cancel()
+        saveItem(info, barcode, realDate = date)
+    }
+
+    /**
+     * M3 voice fallback. The date could not be read, so — before
+     * any estimate — the phone asks Firat to say it, or to say
+     * "estimate it". Listening starts a few seconds after the
+     * spoken prompt, so the recogniser does not hear the phone's
+     * own voice. Silence for ~8 seconds, or no microphone /
+     * recogniser on the device, falls back to the auto-estimate.
+     */
+    private fun enterListeningPhase() {
+        if (phase != Phase.READING_EXPIRY) return
+        phase = Phase.LISTENING_FOR_DATE
+        prompt = "Tell me the date — or say 'estimate it'"
+        listenAttempts = 0
+        startListening(firstTime = true)
+    }
+
+    private fun startListening(firstTime: Boolean) {
+        if (phase != Phase.LISTENING_FOR_DATE) return
+        if (!voiceListener.canListen()) {
+            // No mic permission or no recogniser: do not wait —
+            // estimate now and say so in saveItem.
+            val info = pendingProduct ?: return
+            val barcode = pendingBarcode ?: return
+            saveItem(info, barcode, realDate = null)
+            return
+        }
+        val generation = ++listenGeneration
+        if (firstTime) {
+            voice.speak("I can't read that date — tell me what it says, or say 'estimate it'.")
+        }
+        listenJob?.cancel()
+        listenJob = viewModelScope.launch {
+            delay(LISTEN_START_DELAY_MS)
+            if (generation != listenGeneration || phase != Phase.LISTENING_FOR_DATE) return@launch
+            voiceListener.listenOnce(
+                onResult = { text -> onSpokenDate(text) },
+                onNoResult = { onListenSilent() },
             )
-            savedThisSession += item
-            lastItem = item
-            lastProduct = info
-            scannedCount++
-            phase = Phase.CONFIRMED
-            prompt = "Saved — show me the next barcode"
-            voice.beep()
-            val pack = info.packSize?.let { ", $it" } ?: ""
-            voice.speak("${info.name}$pack, going in the ${item.location}.")
-            voice.speak("Next item.")
+            listenTimeoutJob?.cancel()
+            listenTimeoutJob = viewModelScope.launch {
+                delay(LISTEN_TIMEOUT_MS)
+                if (generation == listenGeneration && phase == Phase.LISTENING_FOR_DATE) {
+                    voiceListener.stopListening()
+                    onListenSilent()
+                }
+            }
+        }
+    }
+
+    /** One spoken utterance arrived. */
+    private fun onSpokenDate(text: String) {
+        listenTimeoutJob?.cancel()
+        if (phase != Phase.LISTENING_FOR_DATE) return
+        val info = pendingProduct ?: return
+        val barcode = pendingBarcode ?: return
+        if ("estimate" in text.lowercase()) {
+            saveItem(info, barcode, realDate = null)
+            return
+        }
+        val date = ExpiryDateParser.parseSpoken(text)
+        if (date != null) {
+            saveItem(info, barcode, realDate = date)
+            return
+        }
+        // Heard something, but no date in it: ask once more, then
+        // estimate rather than looping forever.
+        if (listenAttempts == 0) {
+            listenAttempts = 1
+            voice.speak("Sorry, I didn't catch that — tell me the date, or say 'estimate it'.")
+            startListening(firstTime = false)
+            return
+        }
+        saveItem(info, barcode, realDate = null)
+    }
+
+    /** Nothing heard (error, no speech, or the ~8s silence watchdog). */
+    private fun onListenSilent() {
+        listenTimeoutJob?.cancel()
+        if (phase != Phase.LISTENING_FOR_DATE) return
+        val info = pendingProduct ?: return
+        val barcode = pendingBarcode ?: return
+        saveItem(info, barcode, realDate = null)
+    }
+
+    /**
+     * Save the pending item. A real date (read or spoken) is saved
+     * with expiryEstimated=false; a null date means the v9
+     * auto-estimate, always flagged ESTIMATED and always said out
+     * loud as an estimate — never silently.
+     */
+    private fun saveItem(
+        info: OpenFoodFactsClient.ProductInfo,
+        barcode: String,
+        realDate: LocalDate?,
+    ) {
+        expiryTimeoutJob?.cancel()
+        listenJob?.cancel()
+        listenTimeoutJob?.cancel()
+        val item = repository.addScannedItem(
+            info = info,
+            barcode = barcode,
+            rules = rules,
+            existingItems = existingItems + savedThisSession,
+            realExpiryDate = realDate,
+        )
+        savedThisSession += item
+        lastItem = item
+        lastProduct = info
+        scannedCount++
+        phase = Phase.CONFIRMED
+        // Stop the microphone AFTER the phase has moved: a late
+        // recogniser error callback then sees CONFIRMED and returns,
+        // instead of re-entering the listen fallback and saving twice.
+        voiceListener.stopListening()
+        prompt = "Saved — show me the next barcode"
+        voice.beep()
+        val pack = info.packSize?.let { ", $it" } ?: ""
+        if (realDate != null) {
+            voice.speak("${info.name}$pack, expires ${speakDate(realDate)}, going in the ${item.location}.")
+        } else {
+            val estimated = item.expiryDate?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+            val estimatedSpoken = estimated?.let { speakDate(it) } ?: "soon"
+            voice.speak("No date I could read, so I've estimated $estimatedSpoken, going in the ${item.location}.")
+        }
+        voice.speak("Next item.")
+        viewModelScope.launch {
             delay(CONFIRMED_SHOW_MS)
             if (phase == Phase.CONFIRMED) {
+                pendingProduct = null
+                pendingBarcode = null
                 phase = Phase.READY
                 prompt = "Show me the barcode"
                 lastActivityAtMs = System.currentTimeMillis()
@@ -113,15 +289,30 @@ class ScannerViewModel(
 
     /** Called every couple of seconds by the screen while waiting. */
     fun maybeCoach() {
-        if (phase != Phase.READY) return
         val now = System.currentTimeMillis()
-        if (now - lastActivityAtMs < COACH_AFTER_MS) return
-        if (now - lastCoachedAtMs < COACH_AFTER_MS) return
-        lastCoachedAtMs = now
-        val text = COACHING_PROMPTS[coachIndex % COACHING_PROMPTS.size]
-        coachIndex++
-        coaching = text
-        voice.speak(text)
+        when (phase) {
+            Phase.READY -> {
+                if (now - lastActivityAtMs < COACH_AFTER_MS) return
+                if (now - lastCoachedAtMs < COACH_AFTER_MS) return
+                lastCoachedAtMs = now
+                val text = COACHING_PROMPTS[coachIndex % COACHING_PROMPTS.size]
+                coachIndex++
+                coaching = text
+                voice.speak(text)
+            }
+            Phase.READING_EXPIRY -> {
+                // The expiry phase only lasts 12 seconds, so coach
+                // sooner than the barcode phase or it never fires.
+                if (now - lastActivityAtMs < EXPIRY_COACH_AFTER_MS) return
+                if (now - lastCoachedAtMs < EXPIRY_COACH_AFTER_MS) return
+                lastCoachedAtMs = now
+                val text = EXPIRY_COACHING_PROMPTS[coachIndex % EXPIRY_COACHING_PROMPTS.size]
+                coachIndex++
+                coaching = text
+                voice.speak(text)
+            }
+            else -> return
+        }
     }
 
     /** Loose item with no barcode: set it aside, keep the flow moving. */
@@ -132,18 +323,62 @@ class ScannerViewModel(
     }
 
     fun onDone() {
+        cancelPendingExpiryWork()
         val noun = if (scannedCount == 1) "item" else "items"
         voice.speak("Done scanning. $scannedCount $noun scanned.")
+    }
+
+    /**
+     * The scanner screen is leaving (Back to stock / Done). Drop any
+     * half-read item — it was never confirmed, so it is not saved —
+     * and stop the microphone. Called from the screen's onDispose.
+     */
+    fun onLeave() {
+        cancelPendingExpiryWork()
+    }
+
+    private fun cancelPendingExpiryWork() {
+        expiryTimeoutJob?.cancel()
+        listenJob?.cancel()
+        listenTimeoutJob?.cancel()
+        // Move the phase first: a late recogniser error callback then
+        // sees READY and returns, instead of saving the dropped item.
+        if (phase == Phase.READING_EXPIRY || phase == Phase.LISTENING_FOR_DATE) {
+            phase = Phase.READY
+            prompt = "Show me the barcode"
+        }
+        voiceListener.stopListening()
+        pendingProduct = null
+        pendingBarcode = null
+    }
+
+    /** "12 December" this year, "12 December 2026" otherwise. */
+    private fun speakDate(date: LocalDate): String {
+        val pattern = if (date.year == LocalDate.now().year) "d MMMM" else "d MMMM yyyy"
+        return date.format(DateTimeFormatter.ofPattern(pattern, Locale.UK))
     }
 
     companion object {
         private const val CONFIRMED_SHOW_MS = 2_500L
         private const val COACH_AFTER_MS = 8_000L
+        private const val EXPIRY_COACH_AFTER_MS = 4_000L
         private const val FAILED_RETRY_MS = 10_000L
+        /** No confident OCR date in this long -> ask by voice. */
+        private const val EXPIRY_TIMEOUT_MS = 12_000L
+        /** Let the spoken prompt finish before opening the mic. */
+        private const val LISTEN_START_DELAY_MS = 4_000L
+        /** Silence this long after listening starts -> estimate. */
+        private const val LISTEN_TIMEOUT_MS = 8_000L
         private val COACHING_PROMPTS = listOf(
             "Hold it steady",
             "Move it a bit closer",
             "Tilt it away from the light",
+        )
+        private val EXPIRY_COACHING_PROMPTS = listOf(
+            "Hold it steady",
+            "Move it a bit closer",
+            "Tilt it away from the light",
+            "I can't read that date — try the other side",
         )
     }
 }
@@ -153,11 +388,12 @@ class ScannerViewModelFactory(
     private val lookup: OpenFoodFactsClient,
     private val history: ScanHistory,
     private val voice: VoicePrompter,
+    private val voiceListener: VoiceListener,
 ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
         if (modelClass.isAssignableFrom(ScannerViewModel::class.java)) {
-            return ScannerViewModel(repository, lookup, history, voice) as T
+            return ScannerViewModel(repository, lookup, history, voice, voiceListener) as T
         }
         throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
     }
