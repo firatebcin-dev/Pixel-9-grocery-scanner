@@ -79,7 +79,7 @@ import kotlinx.coroutines.withContext
 fun ScannerScreen(
     repository: StockRepository,
     snapshot: StockRepository.StockSnapshot,
-    onDone: () -> Unit,
+    onDone: (String) -> Unit,
     onBackToStock: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -147,15 +147,36 @@ fun ScannerScreen(
 
     // Switch the analyser between barcode and expiry-date reading
     // as the ViewModel moves through the two phases of a scan.
-    LaunchedEffect(viewModel.phase) {
+    // Re-runs when the camera is granted too, so the M4 voice loop
+    // arms as soon as the session actually starts.
+    LaunchedEffect(viewModel.phase, cameraGranted) {
         when (viewModel.phase) {
             ScannerViewModel.Phase.READING_EXPIRY -> {
+                viewModel.stopCommandListening()
                 analyzer.mode = ScannerAnalyzer.Mode.EXPIRY
                 analyzer.resetExpiry()
             }
+            ScannerViewModel.Phase.READY -> {
+                analyzer.mode = ScannerAnalyzer.Mode.BARCODE
+                // M4 — waiting for the next barcode: listen for
+                // "Done scanning" / "Stop scanning" by voice.
+                // Only once the camera is up, so a stray "done"
+                // before the session starts cannot end it.
+                if (cameraGranted) viewModel.startCommandListening()
+            }
             else -> {
+                viewModel.stopCommandListening()
                 analyzer.mode = ScannerAnalyzer.Mode.BARCODE
             }
+        }
+    }
+
+    // M4 — the session ended (tap or voice): hand the summary back
+    // to Stock and navigate, exactly once.
+    LaunchedEffect(viewModel.sessionEnded) {
+        if (viewModel.sessionEnded) {
+            viewModel.acknowledgeSessionEnd()
+            onDone(viewModel.lastSessionSummary ?: "")
         }
     }
 
@@ -284,6 +305,16 @@ fun ScannerScreen(
                     textAlign = TextAlign.Center,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                // M4 — show that the phone is listening for the stop command.
+                if (viewModel.listeningForDone) {
+                    Text(
+                        text = "Listening for “Done scanning”…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.White,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
                 viewModel.coaching?.let { coaching ->
                     Text(
                         text = coaching,
@@ -312,10 +343,7 @@ fun ScannerScreen(
                 }
                 Spacer(modifier = Modifier.height(12.dp))
                 Button(
-                    onClick = {
-                        viewModel.onDone()
-                        onDone()
-                    },
+                    onClick = { viewModel.onDone() },
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(56.dp),

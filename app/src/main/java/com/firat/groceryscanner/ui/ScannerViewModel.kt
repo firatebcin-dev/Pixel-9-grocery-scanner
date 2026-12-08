@@ -68,6 +68,28 @@ class ScannerViewModel(
         private set
     var coaching by mutableStateOf<String?>(null)
         private set
+    /**
+     * M4 — summary of the session just ended, built by [onDone]:
+     * how many items, what went where, and how many dates were
+     * estimated. The screen reads it after onDone() and hands it to
+     * Stock, where it is shown (and spoken) once.
+     */
+    var lastSessionSummary by mutableStateOf<String?>(null)
+        private set
+    /**
+     * M4 — set by [onDone] (tap or voice) so the screen navigates
+     * back to Stock exactly once, whichever way the session ended.
+     * The screen clears it with [acknowledgeSessionEnd].
+     */
+    var sessionEnded by mutableStateOf(false)
+        private set
+    /**
+     * M4 — true while the "Done scanning" voice loop is armed.
+     * The screen shows this, so Firat can see the phone is
+     * listening for the stop command.
+     */
+    var listeningForDone by mutableStateOf(false)
+        private set
 
     private var rules: List<LocationRule> = emptyList()
     private var existingItems: List<StockItem> = emptyList()
@@ -84,11 +106,65 @@ class ScannerViewModel(
     private var listenTimeoutJob: Job? = null
     private var listenGeneration = 0
     private var listenAttempts = 0
+    // M4 — "Done scanning" voice loop. One utterance at a time,
+    // re-armed while the scanner is waiting for the next barcode.
+    private var commandListenJob: Job? = null
+    private var commandGeneration = 0
+
+    /** M4 — arm the "Done scanning" voice loop (READY phase only). */
+    fun startCommandListening() {
+        if (!voiceListener.canListen()) return
+        if (phase != Phase.READY) return
+        stopCommandListening()
+        listeningForDone = true
+        val generation = ++commandGeneration
+        commandListenJob = viewModelScope.launch {
+            // Let the "Next item" prompt finish before opening the
+            // mic, so the recogniser never hears the phone itself.
+            delay(COMMAND_LISTEN_DELAY_MS)
+            if (generation != commandGeneration || phase != Phase.READY) return@launch
+            voiceListener.listenOnce(
+                onResult = { text -> onCommandHeard(text, generation) },
+                onNoResult = {
+                    // Silence ends one listen, not the loop: re-arm
+                    // while still waiting for the next barcode.
+                    if (generation == commandGeneration && phase == Phase.READY) {
+                        startCommandListening()
+                    } else {
+                        listeningForDone = false
+                    }
+                },
+            )
+        }
+    }
+
+    fun stopCommandListening() {
+        commandGeneration++
+        commandListenJob?.cancel()
+        voiceListener.stopListening()
+        listeningForDone = false
+    }
+
+    private fun onCommandHeard(text: String, generation: Int) {
+        if (generation != commandGeneration || phase != Phase.READY) return
+        val lower = text.lowercase()
+        if ("done scanning" in lower || "stop scanning" in lower ||
+            "finish scanning" in lower || "finished scanning" in lower
+        ) {
+            onDone()
+            return
+        }
+        // Anything else (a stray word, a product name) is ignored —
+        // the barcode flow is untouched — and the loop re-arms.
+        if (phase == Phase.READY) startCommandListening()
+    }
 
     fun startSession(rules: List<LocationRule>, existingItems: List<StockItem>) {
         this.rules = rules
         this.existingItems = existingItems
         lastActivityAtMs = System.currentTimeMillis()
+        sessionEnded = false
+        lastSessionSummary = null
         voice.speak("Ready. Show me the first barcode.")
     }
 
@@ -96,6 +172,7 @@ class ScannerViewModel(
     fun onBarcode(barcode: String) {
         lastActivityAtMs = System.currentTimeMillis()
         if (phase != Phase.READY) return
+        stopCommandListening()
         if (barcode == lastFailedBarcode &&
             System.currentTimeMillis() - lastFailedAtMs < FAILED_RETRY_MS
         ) return
@@ -155,7 +232,7 @@ class ScannerViewModel(
      * any estimate — the phone asks Firat to say it, or to say
      * "estimate it". Listening starts a few seconds after the
      * spoken prompt, so the recogniser does not hear the phone's
-     * own voice. Silence for ~8 seconds, or no microphone /
+     * own voice. Silence for ~30 seconds, or no microphone /
      * recogniser on the device, falls back to the auto-estimate.
      */
     private fun enterListeningPhase() {
@@ -225,7 +302,7 @@ class ScannerViewModel(
         saveItem(info, barcode, realDate = null)
     }
 
-    /** Nothing heard (error, no speech, or the ~8s silence watchdog). */
+    /** Nothing heard (error, no speech, or the ~30s silence watchdog). */
     private fun onListenSilent() {
         listenTimeoutJob?.cancel()
         if (phase != Phase.LISTENING_FOR_DATE) return
@@ -323,9 +400,41 @@ class ScannerViewModel(
     }
 
     fun onDone() {
+        stopCommandListening()
         cancelPendingExpiryWork()
         val noun = if (scannedCount == 1) "item" else "items"
+        lastSessionSummary = buildSessionSummary()
         voice.speak("Done scanning. $scannedCount $noun scanned.")
+        lastSessionSummary?.let { voice.speak(it) }
+        sessionEnded = true
+    }
+
+    /** The screen has navigated back to Stock after onDone(). */
+    fun acknowledgeSessionEnd() {
+        sessionEnded = false
+    }
+
+    /**
+     * M4 — one short summary of the session: count, where things
+     * went, and how many dates were estimated rather than read.
+     * Nothing is hidden: an estimated date is called an estimate.
+     */
+    fun buildSessionSummary(): String? {
+        if (savedThisSession.isEmpty()) return null
+        val byLocation = savedThisSession.groupBy { it.location }
+            .entries.sortedByDescending { it.value.size }
+            .joinToString(", ") { (location, items) ->
+                val n = items.size
+                "$n to the ${location.lowercase()}"
+            }
+        val estimated = savedThisSession.count { it.expiryEstimated }
+        val estimatedPart = when (estimated) {
+            0 -> "all with dates read from the pack"
+            savedThisSession.size -> "all with estimated dates"
+            else -> "$estimated with estimated dates"
+        }
+        val noun = if (savedThisSession.size == 1) "item" else "items"
+        return "Scanned ${savedThisSession.size} $noun: $byLocation, $estimatedPart."
     }
 
     /**
@@ -334,6 +443,7 @@ class ScannerViewModel(
      * and stop the microphone. Called from the screen's onDispose.
      */
     fun onLeave() {
+        stopCommandListening()
         cancelPendingExpiryWork()
     }
 
@@ -367,8 +477,10 @@ class ScannerViewModel(
         private const val EXPIRY_TIMEOUT_MS = 12_000L
         /** Let the spoken prompt finish before opening the mic. */
         private const val LISTEN_START_DELAY_MS = 4_000L
-        /** Silence this long after listening starts -> estimate. */
-        private const val LISTEN_TIMEOUT_MS = 8_000L
+        /** Silence this long after listening starts -> estimate. Firat asked 2026-12-08 for 30s, not 8s. */
+        private const val LISTEN_TIMEOUT_MS = 30_000L
+        /** M4 — let the "Next item" prompt finish before the "Done scanning" loop opens the mic. */
+        private const val COMMAND_LISTEN_DELAY_MS = 1_500L
         private val COACHING_PROMPTS = listOf(
             "Hold it steady",
             "Move it a bit closer",
