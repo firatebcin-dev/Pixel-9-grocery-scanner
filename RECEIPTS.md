@@ -92,6 +92,61 @@ order.
   9 items summing to £24.30. Split-label total and the
   Tesco/Sainsbury's/Aldi synthetic cases still pass.
 
+## v1.3 fix — 0.6.3 / versionCode 11 (2026-12-15)
+
+Firat retested the same M&S receipt on 0.6.2: shop, date,
+total and navigation all right ("Nearly there!"), but only 8
+of 9 items showed ("WHOLEMEAL 400 £0.65" missing) and
+"PE TR RST NT" was priced £26.30 instead of £6.30 — the £
+sign OCR'd as a leading 2, so one item cost more than the
+whole receipt. Minor name garbling too ("ScOT SPARK 2L £O",
+"WHITE GRAPE L", "bec. PE TR RST NT", "Cs C GARLIC MAYÓ").
+
+- **Price reconciliation**: implausible prices generate
+  correction candidates (£-as-digit 26.30 -> 6.30, extra
+  leading digit, decimal shifts). A correction is applied
+  only when it makes the items add up to the total exactly,
+  or when the price exceeds the total (certainly wrong) and
+  one candidate clearly improves the sum — always with a
+  note on the review screen, never silently. Ambiguous
+  cases are left alone and flagged instead.
+- **Item-count validation**: "Items: 9" (and variants) is
+  parsed as the expected count. The review screen warns
+  live — "Receipt says 9 items, found 8 — check for a
+  missed line" and/or "Items add up to £23.65, total is
+  £24.30" — recomputed as lines are edited, and never
+  blocks saving.
+- **Missing-line recovery**: price forms £O.65 / O.65 /
+  0.6S / .65 / 65p / £065 (dropped decimal) are recognised;
+  pack-size numbers (400, 2L) are not mistaken for prices;
+  and a visual row containing two priced items (merged
+  neighbours) now yields both items instead of only the
+  last price on the row.
+- **Name cleanup**: stray leading OCR fragments ("bec. ",
+  "Cs C "), trailing £-column artefacts ("£O", "WHITE
+  GRAPE L") and diacritics ("MAYÓ" -> "MAYO") are stripped,
+  mostly-capitalised names normalise ("ScOT" -> "SCOT"),
+  and real abbreviated names ("BERRY BLISS B",
+  "4PT ORG ENG W") are left alone.
+- **Adaptive icon**: the old icon was a teal rounded square
+  on white, so it looked square next to other apps'
+  circular icons. It is now a proper adaptive icon —
+  teal background (`#52B2A6`, sampled from the original),
+  cheeky milk carton extracted onto transparency and
+  scaled into the safe zone as the foreground, with
+  `ic_launcher` / `ic_launcher_round` in
+  `mipmap-anydpi-v26`. minSdk is 29, so every supported
+  device takes the adaptive icon; circular and squircle
+  masks crop cleanly with no clipped carton.
+- Sanity-checked by mirroring the parser in Python: the
+  exact screenshot errors injected (26.30 price, garbled
+  names, "Items: 9") with the wholemeal row in eight
+  garbled price forms and merged into its neighbour's row
+  all yield 9 items summing to £24.30 with a correction
+  note; with the wholemeal truly absent, 8 items at
+  £23.65 plus count and sum warnings. Tesco, Sainsbury's,
+  Aldi and column-order M&S cases still pass.
+
 ## What it does
 
 - **Receipts** in the bottom navigation bar (or the Receipts
@@ -134,5 +189,5 @@ and remain the later step; they will read from `ReceiptStore`.
   as with expiry OCR in M3.
 - Cannot be compiled in the Muse VM (no Android SDK) — the GitHub
   Actions build is the real check, as before. Uninstall the old
-  version before installing 0.6.0 (each debug build is signed with
+  version before installing a new build (each debug build is signed with
   a different temporary key).

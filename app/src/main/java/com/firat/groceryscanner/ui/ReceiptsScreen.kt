@@ -109,6 +109,10 @@ fun ReceiptsScreen(
     var draftShop by rememberSaveable { mutableStateOf("") }
     var draftDate by rememberSaveable { mutableStateOf("") }
     var draftTotal by rememberSaveable { mutableStateOf("") }
+    // Expected item count from "Items: 9" (-1 = not printed),
+    // and parser correction notes, for review warnings.
+    var draftExpectedCount by rememberSaveable { mutableStateOf(-1) }
+    var draftNotes by rememberSaveable { mutableStateOf("") }
     val draftLines = rememberSaveable(
         saver = listSaver<androidx.compose.runtime.snapshots.SnapshotStateList<DraftLine>, String>(
             save = { lines -> lines.flatMap { listOf(it.text, it.priceText) } },
@@ -149,6 +153,8 @@ fun ReceiptsScreen(
                 draftShop = parsed.shop ?: ""
                 draftDate = parsed.date ?: ""
                 draftTotal = parsed.totalPence?.let { formatPounds(it) } ?: ""
+                draftExpectedCount = parsed.expectedItemCount ?: -1
+                draftNotes = parsed.notes.joinToString("\n")
                 draftLines.clear()
                 draftLines.addAll(
                     parsed.lines.map { line ->
@@ -171,6 +177,8 @@ fun ReceiptsScreen(
             onDateChange = { draftDate = it },
             total = draftTotal,
             onTotalChange = { draftTotal = it },
+            expectedItemCount = draftExpectedCount.takeIf { it >= 0 },
+            notes = draftNotes.lines().filter { it.isNotBlank() },
             lines = draftLines,
             onSave = {
                 viewModel.saveReceipt(
@@ -613,12 +621,38 @@ private fun ReceiptReviewContent(
     onDateChange: (String) -> Unit,
     total: String,
     onTotalChange: (String) -> Unit,
+    expectedItemCount: Int?,
+    notes: List<String>,
     lines: MutableList<DraftLine>,
     onSave: () -> Unit,
     onDiscard: () -> Unit,
     onBackToStock: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    // Live count/sum warnings (v1.3): recomputed as Firat
+    // edits, so fixing a missed/misread line clears them.
+    // They never block saving.
+    val foundCount = lines.count { it.text.isNotBlank() }
+    val totalPence = parsePounds(total)
+    val itemsSumPence = lines
+        .filter { it.text.isNotBlank() }
+        .sumOf { parsePounds(it.priceText) ?: 0 }
+    val warnings = buildList {
+        if (expectedItemCount != null && foundCount != expectedItemCount) {
+            add(
+                "Receipt says $expectedItemCount items, found $foundCount " +
+                    "— check for a missed line.",
+            )
+        }
+        if (totalPence != null && foundCount > 0 && itemsSumPence != totalPence) {
+            add(
+                "Items add up to £${formatPounds(itemsSumPence)}, total is " +
+                    "£${formatPounds(totalPence)} — check for a missed " +
+                    "or misread line.",
+            )
+        }
+    }
+
     LazyColumn(modifier = modifier.padding(16.dp)) {
         item {
             Row {
@@ -666,6 +700,32 @@ private fun ReceiptReviewContent(
                     singleLine = true,
                     modifier = Modifier.width(120.dp),
                 )
+            }
+            if (notes.isNotEmpty() || warnings.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(16.dp))
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        for (note in notes) {
+                            Text(
+                                note,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                        }
+                        for (warning in warnings) {
+                            Text(
+                                warning,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                        }
+                    }
+                }
             }
             Spacer(modifier = Modifier.height(16.dp))
             Text(

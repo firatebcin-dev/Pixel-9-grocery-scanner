@@ -1,0 +1,102 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Adaptive-icon foreground (2026-12-15): hand-drawn vector version of
+  the cheeky milk carton from app_icon.webp, replacing a binary PNG
+  foreground so the icon can be pushed as UTF-8 text. The carton sits
+  on transparency, centred inside the adaptive-icon safe circle
+  (central 66% of the 432x432 viewport), over the teal background in
+  @color/ic_launcher_background. Circular/squircle launcher masks
+  therefore crop only background, never the carton.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="432"
+    android:viewportHeight="432">
+
+    <!-- Folded top seal -->
+    <path
+        android:pathData="M162,98 L270,98 Q282,98 282,110 L282,138 L150,138 L150,110 Q150,98 162,98 Z"
+        android:fillColor="#1299A6"
+        android:strokeColor="#0B5E63"
+        android:strokeWidth="10"
+        android:strokeLineJoin="round" />
+
+    <!-- Roof, side fold (darker teal triangle) -->
+    <path
+        android:pathData="M282,138 L308,178 L260,198 Z"
+        android:fillColor="#0E7C86"
+        android:strokeColor="#0B5E63"
+        android:strokeWidth="10"
+        android:strokeLineJoin="round" />
+
+    <!-- Roof, front slope -->
+    <path
+        android:pathData="M150,138 L282,138 L260,198 L130,186 Z"
+        android:fillColor="#FFFFFF"
+        android:strokeColor="#0B5E63"
+        android:strokeWidth="10"
+        android:strokeLineJoin="round" />
+
+    <!-- Side face -->
+    <path
+        android:pathData="M260,198 L308,178 L308,316 Q308,326 298,329 L260,338 Z"
+        android:fillColor="#E3EFED"
+        android:strokeColor="#0B5E63"
+        android:strokeWidth="10"
+        android:strokeLineJoin="round" />
+
+    <!-- Front face -->
+    <path
+        android:pathData="M130,186 L260,198 L260,338 L142,330 Q130,329 130,317 Z"
+        android:fillColor="#FFFFFF"
+        android:strokeColor="#0B5E63"
+        android:strokeWidth="10"
+        android:strokeLineJoin="round" />
+
+    <!-- Fold line across the front, below the roof -->
+    <path
+        android:pathData="M146,206 L244,214"
+        android:fillColor="#00000000"
+        android:strokeColor="#0B5E63"
+        android:strokeWidth="8"
+        android:strokeLineCap="round" />
+
+    <!-- Barcode on the side face -->
+    <path
+        android:pathData="M273,270 L273,310 M281,268 L281,308 M287,267 L287,307 M294,265 L294,305 M300,264 L300,303"
+        android:fillColor="#00000000"
+        android:strokeColor="#0B5E63"
+        android:strokeWidth="4"
+        android:strokeLineCap="round" />
+
+    <!-- Eyes -->
+    <path
+        android:pathData="M168,251 a11,11 0 1,0 0.01,0 Z"
+        android:fillColor="#0B5E63" />
+    <path
+        android:pathData="M222,255 a11,11 0 1,0 0.01,0 Z"
+        android:fillColor="#0B5E63" />
+
+    <!-- Eye highlights -->
+    <path
+        android:pathData="M172,254.4 a3.6,3.6 0 1,0 0.01,0 Z"
+        android:fillColor="#FFFFFF" />
+    <path
+        android:pathData="M226,258.4 a3.6,3.6 0 1,0 0.01,0 Z"
+        android:fillColor="#FFFFFF" />
+    <path
+        android:pathData="M164,263.2 a1.8,1.8 0 1,0 0.01,0 Z"
+        android:fillColor="#FFFFFF" />
+    <path
+        android:pathData="M218,267.2 a1.8,1.8 0 1,0 0.01,0 Z"
+        android:fillColor="#FFFFFF" />
+
+    <!-- Smile -->
+    <path
+        android:pathData="M178,284 Q195,302 212,286"
+        android:fillColor="#00000000"
+        android:strokeColor="#0B5E63"
+        android:strokeWidth="8"
+        android:strokeLineCap="round" />
+</vector>
