@@ -15,11 +15,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.firat.groceryscanner.data.LocalScanStore
+import com.firat.groceryscanner.data.ReceiptStore
 import com.firat.groceryscanner.data.ScanHistory
 import com.firat.groceryscanner.data.StockOverrides
 import com.firat.groceryscanner.data.StockRepository
 import com.firat.groceryscanner.data.SupabaseBackend
 import com.firat.groceryscanner.data.SupabaseConfig
+import com.firat.groceryscanner.ui.ReceiptsScreen
+import com.firat.groceryscanner.ui.ReceiptsViewModel
+import com.firat.groceryscanner.ui.ReceiptsViewModelFactory
 import com.firat.groceryscanner.ui.ScannerScreen
 import com.firat.groceryscanner.ui.StockScreen
 import com.firat.groceryscanner.ui.StockViewModel
@@ -49,10 +53,12 @@ import kotlinx.coroutines.withContext
  *   taps, and using things up is tap-to-edit.
  * - The scanner's "Done scanning" tap hands its session summary
  *   back here, and Stock shows it once.
+ * - Receipts (2026-12-15): read-and-store only, reached from the
+ *   Receipts button on Stock. No matching/analytics yet.
  */
 class MainActivity : ComponentActivity() {
 
-    private enum class Screen { STOCK, SCAN }
+    private enum class Screen { STOCK, SCAN, RECEIPTS }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -71,6 +77,12 @@ class MainActivity : ComponentActivity() {
                     val voice = remember { VoicePrompter(context) }
                     val stockViewModel: StockViewModel = viewModel(
                         factory = StockViewModelFactory(repository, voice),
+                    )
+                    val receiptsViewModel: ReceiptsViewModel = viewModel(
+                        factory = ReceiptsViewModelFactory(
+                            remember { ReceiptStore(context) },
+                            voice,
+                        ),
                     )
                     var screen by remember { mutableStateOf(Screen.STOCK) }
                     var snapshot by remember { mutableStateOf<StockRepository.StockSnapshot?>(null) }
@@ -96,6 +108,11 @@ class MainActivity : ComponentActivity() {
                     }
 
                     when {
+                        screen == Screen.RECEIPTS -> ReceiptsScreen(
+                            viewModel = receiptsViewModel,
+                            voice = voice,
+                            onBackToStock = { screen = Screen.STOCK },
+                        )
                         error != null -> androidx.compose.material3.Text(
                             "Could not load stock: $error",
                         )
@@ -127,6 +144,7 @@ class MainActivity : ComponentActivity() {
                             viewModel = stockViewModel,
                             rules = snapshot!!.rules,
                             onStartScanning = startScanning,
+                            onOpenReceipts = { screen = Screen.RECEIPTS },
                         )
                     }
                 }

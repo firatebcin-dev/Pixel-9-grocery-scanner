@@ -74,11 +74,29 @@ data class StockEvent(
     val createdAt: String, // ISO-8601
 )
 
+/**
+ * One line read from a receipt: the item text as printed (editable
+ * on the review screen) and its price, when one was found.
+ */
+@Serializable
+data class ReceiptLine(
+    val text: String,
+    val pricePence: Int? = null,
+)
+
+/**
+ * A saved receipt. Receipt reading v1 (2026-12-15) is read-and-store
+ * only: lines are kept as read/edited, with the raw OCR text for
+ * later matching. No stock matching or spend analytics yet.
+ */
 @Serializable
 data class Receipt(
     val id: Long,
     val store: String? = null,
-    val date: String? = null,
+    val date: String? = null, // yyyy-MM-dd, or null if not read
     val totalPence: Int? = null,
     val photoPath: String? = null,
+    val lines: List<ReceiptLine> = emptyList(),
+    val rawText: String? = null,
+    val savedAt: String? = null, // ISO-8601
 )
