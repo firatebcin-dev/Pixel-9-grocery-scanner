@@ -26,6 +26,7 @@ import com.firat.groceryscanner.data.ScanHistory
 import com.firat.groceryscanner.data.StockOverrides
 import com.firat.groceryscanner.data.StockRepository
 import com.firat.groceryscanner.data.SupabaseSync
+import com.firat.groceryscanner.ui.DashboardScreen
 import com.firat.groceryscanner.ui.ReceiptsScreen
 import com.firat.groceryscanner.ui.ReceiptsViewModel
 import com.firat.groceryscanner.ui.ReceiptsViewModelFactory
@@ -66,13 +67,14 @@ import kotlinx.coroutines.withContext
  *   not configured or not signed in.
  * - Navigation (2026-12-15): Firat asked to go back and forth
  *   between the pages, so a bottom navigation bar (Stock / Scan
- *   / Receipts) is visible on every main screen. Saved receipts
- *   and the stock list live in their ViewModels/stores, so
- *   switching pages loses neither; leaving Scan reloads Stock.
+ *   / Receipts / Dashboard) is visible on every main screen.
+ *   Saved receipts and the stock list live in their
+ *   ViewModels/stores, so switching pages loses neither; leaving
+ *   Scan reloads Stock, and opening Dashboard reloads its data.
  */
 class MainActivity : ComponentActivity() {
 
-    private enum class Screen { STOCK, SCAN, RECEIPTS }
+    private enum class Screen { STOCK, SCAN, RECEIPTS, DASHBOARD }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -140,6 +142,13 @@ class MainActivity : ComponentActivity() {
                             // anything just scanned shows up.
                             refreshKey++
                         }
+                        if (target == Screen.DASHBOARD) {
+                            // Dashboard reads finished items and
+                            // events from the repository snapshot,
+                            // so reload it (and receipts) on entry.
+                            refreshKey++
+                            receiptsViewModel.reload()
+                        }
                         screen = target
                     }
                     val startScanning: () -> Unit = { navigate(Screen.SCAN) }
@@ -147,7 +156,9 @@ class MainActivity : ComponentActivity() {
                     // System back from the scanner returns to Stock.
                     // Receipts handles its own back (sub-screen ->
                     // list -> Stock) inside ReceiptsScreen.
-                    BackHandler(enabled = screen == Screen.SCAN) {
+                    BackHandler(
+                        enabled = screen == Screen.SCAN || screen == Screen.DASHBOARD,
+                    ) {
                         navigate(Screen.STOCK)
                     }
 
@@ -172,6 +183,12 @@ class MainActivity : ComponentActivity() {
                                     icon = { Text("🧾") },
                                     label = { Text("Receipts") },
                                 )
+                                NavigationBarItem(
+                                    selected = screen == Screen.DASHBOARD,
+                                    onClick = { navigate(Screen.DASHBOARD) },
+                                    icon = { Text("📊") },
+                                    label = { Text("Dashboard") },
+                                )
                             }
                         },
                     ) { padding ->
@@ -188,6 +205,17 @@ class MainActivity : ComponentActivity() {
                         )
                         snapshot == null -> Text(
                             "Loading your stock…",
+                            modifier = Modifier.padding(padding),
+                        )
+                        screen == Screen.DASHBOARD -> DashboardScreen(
+                            activeItems = if (stockViewModel.itemsLoaded) {
+                                stockViewModel.items
+                            } else {
+                                snapshot!!.activeItems
+                            },
+                            finishedItems = snapshot!!.finishedItems,
+                            events = repository.loadEvents(),
+                            receipts = receiptsViewModel.receipts,
                             modifier = Modifier.padding(padding),
                         )
                         screen == Screen.SCAN -> ScannerScreen(
