@@ -1,10 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Camera + mic are declared now for M2/M3. M1 does NOT use them:
-         the camera and microphone stay off until the scan milestones. -->
+    <!-- Camera only, and only while scanning. No microphone:
+         voice input was removed on 2026-12-15, spoken prompts stay. -->
     <uses-permission android:name="android.permission.CAMERA" />
-    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 

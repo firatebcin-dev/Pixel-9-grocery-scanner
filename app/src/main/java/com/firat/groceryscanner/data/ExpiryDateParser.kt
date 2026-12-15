@@ -3,8 +3,8 @@ package com.firat.groceryscanner.data
 import java.time.LocalDate
 
 /**
- * M3 — expiry-date parsing, shared by the OCR path and the spoken
- * voice-fallback path. Pure Kotlin, no Android dependency.
+ * Expiry-date parsing, shared by the OCR path and typed date entry
+ * in the stock edit dialog. Pure Kotlin, no Android dependency.
  *
  * Trust rule (Scope p.5): the system never guesses silently. A date
  * is only accepted when it parses cleanly AND is plausible:
@@ -14,8 +14,8 @@ import java.time.LocalDate
  *   - not in the past — a date before today is treated as NO
  *     confident date, never saved as valid stock (the scope says
  *     past expiry means assumed no longer in stock).
- * Anything else returns null, and the caller falls back — first to
- * the voice prompt, then to the auto-estimate, always flagged.
+ * Anything else returns null, and the caller falls back to the
+ * auto-estimate, always flagged ESTIMATED.
  *
  * UK day-first throughout: 15/12/2026 is 15 December, never
  * 12 December. The one exception is a numeric date where the
@@ -39,7 +39,7 @@ object ExpiryDateParser {
         "dec" to 12, "december" to 12,
     )
 
-    /** Words the voice recogniser may return instead of digits. */
+    /** Number words a typed date may use instead of digits. */
     private val NUMBER_WORDS = mapOf(
         "one" to 1, "two" to 2, "three" to 3, "four" to 4, "five" to 5,
         "six" to 6, "seven" to 7, "eight" to 8, "nine" to 9, "ten" to 10,
@@ -79,7 +79,7 @@ object ExpiryDateParser {
     /** December 15th 2026, Dec 15, 2026. */
     private val MONTH_DAY_YEAR =
         Regex("""($MONTH_NAME)\.?\s*(\d{1,2})(?:st|nd|rd|th)?\s*,?\s*(\d{2,4})""", RegexOption.IGNORE_CASE)
-    /** 15 Dec / December 15 — no year (spoken only, see parseSpoken). */
+    /** 15 Dec / December 15 — no year (typed entry, see parseTyped). */
     private val DAY_MONTH_NO_YEAR =
         Regex("""(\d{1,2})(?:st|nd|rd|th)?\s*($MONTH_NAME)\.?""", RegexOption.IGNORE_CASE)
     private val MONTH_DAY_NO_YEAR =
@@ -222,7 +222,7 @@ object ExpiryDateParser {
      * nothing plausible is heard — the caller re-asks once, then
      * estimates, never saving a guessed date.
      */
-    fun parseSpoken(text: String, today: LocalDate = LocalDate.now()): LocalDate? {
+    fun parseTyped(text: String, today: LocalDate = LocalDate.now()): LocalDate? {
         var cleaned = text.lowercase()
             .replace(" slash ", "/")
             .replace(" stroke ", "/")

@@ -13,8 +13,8 @@ android {
         applicationId = "com.firat.groceryscanner"
         minSdk = 29
         targetSdk = 34
-        versionCode = 6
-        versionName = "0.4.0-m4"
+        versionCode = 7
+        versionName = "0.5.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

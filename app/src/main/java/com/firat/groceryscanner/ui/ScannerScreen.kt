@@ -55,25 +55,24 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 /**
- * M2/M3 — live hands-free camera screen.
+ * Live hands-free camera screen.
  *
  * CameraX shows a continuous live preview; ML Kit analyses every
- * frame on-device. There is NO capture button and NO tap to scan:
- * when a barcode is confirmed, the phone beeps, looks the product up,
- * then asks for the expiry date and reads it with ML Kit text
- * recognition (M3) — or, if it cannot read it, asks Firat to say it
- * (voice fallback) before ever estimating. Only then does it save
- * the item to stock and get ready for the next one. The camera and
- * microphone are off until this screen opens and are released when
- * it closes — on-demand only, as agreed.
+ * frame on-device. There is NO capture button and NO tap to scan an
+ * item: when a barcode is confirmed, the phone beeps, looks the
+ * product up, then asks for the expiry date and reads it with ML Kit
+ * text recognition. If it cannot read the date in the 12s window,
+ * the expiry is auto-estimated and flagged ESTIMATED. Only then does
+ * it save the item to stock and get ready for the next one. The
+ * camera is off until this screen opens and is released when it
+ * closes — on-demand only, as agreed.
  *
- * Permissions are asked once, on first entry. The camera is
- * required; the microphone is optional — without it the voice
- * fallback is skipped and unreadable dates go straight to the
- * auto-estimate. If the camera is denied, the screen explains why
- * it is needed and offers Settings — it never loops the request.
- * Coaching prompts appear in large text and out loud when nothing
- * has been read for a while.
+ * Voice input was removed on 2026-12-15; spoken prompts stay, and
+ * "Done scanning" is a tap. Camera permission is asked once, on
+ * first entry. If it is denied, the screen explains why it is
+ * needed and offers Settings — it never loops the request. Coaching
+ * prompts appear in large text and out loud when nothing has been
+ * read for a while.
  */
 @Composable
 fun ScannerScreen(
@@ -86,14 +85,12 @@ fun ScannerScreen(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val voice = remember { VoicePrompter(context) }
-    val voiceListener = remember { VoiceListener(context) }
     val viewModel: ScannerViewModel = viewModel(
         factory = ScannerViewModelFactory(
             repository = repository,
             lookup = remember { OpenFoodFactsClient() },
             history = remember { ScanHistory(context) },
             voice = voice,
-            voiceListener = voiceListener,
         ),
     )
     val analyzer = remember {
@@ -110,68 +107,40 @@ fun ScannerScreen(
                 PackageManager.PERMISSION_GRANTED,
         )
     }
-    var micGranted by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-                PackageManager.PERMISSION_GRANTED,
-        )
-    }
     var permissionAsked by rememberSaveable { mutableStateOf(false) }
     val permissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions(),
-    ) { result ->
-        cameraGranted = result[Manifest.permission.CAMERA] == true
-        micGranted = result[Manifest.permission.RECORD_AUDIO] == true
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        cameraGranted = granted
         if (!cameraGranted) {
             voice.speak("Camera permission is needed to scan. You can turn it on in Settings.")
         }
     }
 
-    // Ask once, the first time this screen opens: camera (required)
-    // and microphone (optional — only for the M3 voice fallback).
-    // Either one missing triggers the request, so an M2 install
-    // that already granted the camera still gets asked for the mic.
+    // Ask once, the first time this screen opens: camera only.
+    // (No microphone — voice input was removed on 2026-12-15.)
     LaunchedEffect(Unit) {
-        if ((!cameraGranted || !micGranted) && !permissionAsked) {
+        if (!cameraGranted && !permissionAsked) {
             permissionAsked = true
-            permissionLauncher.launch(
-                arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO),
-            )
+            permissionLauncher.launch(Manifest.permission.CAMERA)
         }
-    }
-
-    // Keep the voice listener in step with the mic permission.
-    LaunchedEffect(micGranted) {
-        voiceListener.micGranted = micGranted
     }
 
     // Switch the analyser between barcode and expiry-date reading
     // as the ViewModel moves through the two phases of a scan.
-    // Re-runs when the camera is granted too, so the M4 voice loop
-    // arms as soon as the session actually starts.
-    LaunchedEffect(viewModel.phase, cameraGranted) {
+    LaunchedEffect(viewModel.phase) {
         when (viewModel.phase) {
             ScannerViewModel.Phase.READING_EXPIRY -> {
-                viewModel.stopCommandListening()
                 analyzer.mode = ScannerAnalyzer.Mode.EXPIRY
                 analyzer.resetExpiry()
             }
-            ScannerViewModel.Phase.READY -> {
-                analyzer.mode = ScannerAnalyzer.Mode.BARCODE
-                // M4 — waiting for the next barcode: listen for
-                // "Done scanning" / "Stop scanning" by voice.
-                // Only once the camera is up, so a stray "done"
-                // before the session starts cannot end it.
-                if (cameraGranted) viewModel.startCommandListening()
-            }
             else -> {
-                viewModel.stopCommandListening()
                 analyzer.mode = ScannerAnalyzer.Mode.BARCODE
             }
         }
     }
 
-    // M4 — the session ended (tap or voice): hand the summary back
+    // The session ended (tap): hand the summary back
     // to Stock and navigate, exactly once.
     LaunchedEffect(viewModel.sessionEnded) {
         if (viewModel.sessionEnded) {
@@ -230,7 +199,6 @@ fun ScannerScreen(
             cameraProvider?.unbindAll()
             analyzer.close()
             voice.shutdown()
-            voiceListener.destroy()
             viewModel.onLeave()
         }
     }
@@ -274,8 +242,7 @@ fun ScannerScreen(
                 Text(
                     text = when (viewModel.phase) {
                         ScannerViewModel.Phase.LOOKING_UP -> "Looking that up…"
-                        ScannerViewModel.Phase.READING_EXPIRY -> "Show me the expiry date — or say it"
-                        ScannerViewModel.Phase.LISTENING_FOR_DATE -> "Tell me the date — or say 'estimate it'"
+                        ScannerViewModel.Phase.READING_EXPIRY -> "Show me the expiry date"
                         ScannerViewModel.Phase.CONFIRMED -> "Saved — show me the next barcode"
                         ScannerViewModel.Phase.READY -> "Show me the barcode"
                     },
@@ -284,10 +251,8 @@ fun ScannerScreen(
                     textAlign = TextAlign.Center,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                // During the date phases, show which item the date belongs to.
-                if (viewModel.phase == ScannerViewModel.Phase.READING_EXPIRY ||
-                    viewModel.phase == ScannerViewModel.Phase.LISTENING_FOR_DATE
-                ) {
+                // During the date phase, show which item the date belongs to.
+                if (viewModel.phase == ScannerViewModel.Phase.READING_EXPIRY) {
                     viewModel.pendingProduct?.let { pending ->
                         Text(
                             text = pending.name,
@@ -305,16 +270,6 @@ fun ScannerScreen(
                     textAlign = TextAlign.Center,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                // M4 — show that the phone is listening for the stop command.
-                if (viewModel.listeningForDone) {
-                    Text(
-                        text = "Listening for “Done scanning”…",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color.White,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
                 viewModel.coaching?.let { coaching ->
                     Text(
                         text = coaching,

@@ -36,7 +36,7 @@ import java.time.LocalDate
  * could only be fixed by rescanning. Tapping any stock card now
  * opens this dialog. Nothing here needs typing in the *scan* flow
  * — typing only ever happens here, in Stock, when Firat chooses
- * to edit. The date field accepts what the voice fallback accepts
+ * to edit. The date field accepts plain typed dates
  * ("15 December", "15/12/2026", "fifteenth of December"), parsed
  * by the same [ExpiryDateParser], so dates are never silently
  * wrong: an unparsable date blocks Save and says so.
@@ -80,7 +80,7 @@ fun StockEditDialog(
         val realDate: LocalDate? = if (dateInput.isBlank()) {
             null
         } else {
-            ExpiryDateParser.parseSpoken(dateInput)
+            ExpiryDateParser.parseTyped(dateInput)
                 ?: ExpiryDateParser.parseOcr(dateInput)
         }
         if (dateInput.isNotBlank() && realDate == null && estimatedDate == null) {

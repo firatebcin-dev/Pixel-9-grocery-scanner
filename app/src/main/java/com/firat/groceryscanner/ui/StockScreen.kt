@@ -10,7 +10,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.foundation.lazy.LazyColumn
@@ -32,17 +31,16 @@ import com.firat.groceryscanner.model.StockItem
  * ESTIMATED badge — plus anything scanned in M2, which joins the list
  * as soon as it is saved.
  *
- * M4: Stock is no longer view-only.
+ * Stock is not view-only.
  * - Tap any item to edit it: quantity, expiry date, location, mark
- *   used up, or delete. Edits save on-device immediately.
- * - The voice bar listens for "Start scanning" and for use-up by
- *   voice ("I've used all the milk", "there's only half left").
- *   What the phone heard, and what it did about it, is shown on
- *   screen — a use-up that matches two items asks which one
- *   instead of guessing.
+ *   used up, or delete. Edits save on-device immediately and the
+ *   list refreshes straight away.
  * - After a scan session, the session summary is shown at the top.
  * - Items with a barcode offer "Correct the name / brand" from the
  *   edit dialog; the correction is remembered per barcode.
+ *
+ * Voice input was removed on 2026-12-15; spoken prompts stay, and
+ * "Start scanning" is a tap.
  */
 @Composable
 fun StockScreen(
@@ -50,8 +48,6 @@ fun StockScreen(
     viewModel: StockViewModel,
     rules: List<LocationRule>,
     modifier: Modifier = Modifier,
-    micGranted: Boolean = true,
-    onRequestMic: (() -> Unit)? = null,
     onStartScanning: (() -> Unit)? = null,
 ) {
     LazyColumn(modifier = modifier.padding(16.dp)) {
@@ -77,59 +73,14 @@ fun StockScreen(
                     Text("Start scanning", style = MaterialTheme.typography.titleLarge)
                 }
             }
-            // M4 — voice commands on the Stock screen.
-            Row(modifier = Modifier.padding(top = 8.dp)) {
-                OutlinedButton(
-                    onClick = {
-                        when {
-                            viewModel.listening -> viewModel.stopListening()
-                            !micGranted -> onRequestMic?.invoke()
-                            else -> viewModel.startListening { onStartScanning?.invoke() }
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        when {
-                            viewModel.listening -> "Listening… tap to stop"
-                            !micGranted -> "Allow microphone to speak"
-                            else -> "Speak — “Start scanning”"
-                        },
-                    )
-                }
-            }
-            viewModel.voiceMessage?.let { message ->
+            viewModel.statusMessage?.let { message ->
                 Text(
                     message,
                     style = MaterialTheme.typography.bodyMedium,
                     modifier = Modifier.padding(top = 8.dp),
                 )
             }
-            viewModel.lastHeard?.let { heard ->
-                Text(
-                    "Heard: “$heard”",
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.padding(top = 4.dp),
-                )
-            }
-            // M4 — ambiguous use-up: ask, don't guess.
-            viewModel.disambiguation?.let { pending ->
-                Column(modifier = Modifier.padding(top = 8.dp)) {
-                    Text(
-                        "Did you mean:",
-                        style = MaterialTheme.typography.titleMedium,
-                    )
-                    pending.candidates.forEach { candidate ->
-                        TextButton(onClick = { viewModel.chooseDisambiguation(candidate) }) {
-                            Text(candidate.name)
-                        }
-                    }
-                    TextButton(onClick = { viewModel.dismissDisambiguation() }) {
-                        Text("Neither — cancel")
-                    }
-                }
-            }
-            // M4 — session summary, after "Done scanning".
+            // Session summary, after "Done scanning".
             viewModel.sessionSummary?.let { summary ->
                 Card(
                     modifier = Modifier
@@ -162,7 +113,7 @@ fun StockScreen(
         }
     }
 
-    // M4 — edit / correct dialogs.
+    // Edit / correct dialogs.
     viewModel.editingItem?.let { item ->
         StockEditDialog(
             item = item,

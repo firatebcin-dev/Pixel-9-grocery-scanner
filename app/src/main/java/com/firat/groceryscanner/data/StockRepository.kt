@@ -163,8 +163,7 @@ class StockRepository(
      * M2/M3 — save a scanned product to stock.
      *
      * Location comes from [resolveLocation]. Expiry: a real date
-     * ([realExpiryDate] — read by ML Kit OCR in M3, or spoken by
-     * Firat in the voice fallback) is saved as-is with
+     * ([realExpiryDate] — read by ML Kit OCR) is saved as-is with
      * expiryEstimated=false. With no real date, expiry is the v9
      * auto-estimate ([ExpiryEstimator] — rule first, then category
      * default, including the 180-day drinks fix), always flagged
