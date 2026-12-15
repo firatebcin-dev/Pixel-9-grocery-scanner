@@ -1,6 +1,7 @@
 package com.firat.groceryscanner.data
 
 import com.firat.groceryscanner.model.ReceiptLine
+import java.text.Normalizer
 import java.time.LocalDate
 
 /**
@@ -37,6 +38,20 @@ import java.time.LocalDate
  * compiler in the VM): synthetic Tesco, Sainsbury's, Aldi and
  * the exact M&S shape Firat tested (see RECEIPTS.md) all parse
  * to the right shop, date, total and item count.
+ *
+ * v1.2 fix (2026-12-15, Firat's retest of the same M&S
+ * receipt): real ML Kit output is column-ordered, so the
+ * capture screen now reconstructs visual rows from bounding
+ * boxes first (see OcrRowReconstructor) and hands them to
+ * [parseRows]. The parser is also hardened for garbled real
+ * output: diacritics are stripped before matching ("VÂT" ->
+ * "VAT"), header/address fragments can never become items,
+ * shop evidence is also taken from website/loyalty lines
+ * ("marksandspencer.com", Sparks -> M&S) when the header logo
+ * is unreadable, the total amount may sit on an adjacent row
+ * to its label, cash tendered/due amounts are excluded, and
+ * when several total candidates exist the one the items
+ * actually add up to wins.
  */
 object ReceiptParser {
 
@@ -118,10 +133,17 @@ object ReceiptParser {
         "VAT NO", "VAT NUMBER", "REG NO", "TEL", "TELEPHONE",
         "WWW", "CO UK", "WELCOME", "PROMO", "PROMOTION",
         "SAVING", "SAVINGS", "COUPON", "VOUCHER",
+        // "Items: 9" count lines, loyalty promo, footer pleas.
+        "ITEMS", "JOIN", "DONATE", "CHARITY", "EXCLUSIVE",
+        "OFFERS", "EARN", "REWARDS",
     )
 
-    // Address/header wording, only treated as admin near the top
-    // of the receipt (an item could contain "park" further down).
+    // Address/header wording. Treated as admin anywhere, not
+    // just near the top: column-ordered OCR can move header
+    // fragments anywhere in the line list (v1.2 — "4 Queens
+    // Road" turned up as an item), and a grocery item name
+    // containing "road"/"centre"/"shopping" is far rarer than
+    // a header fragment. "PARK" is deliberately not here.
     private val headerPhrases = listOf(
         "ROAD", "STREET", "AVENUE", "LANE", "DRIVE", "CENTRE",
         "CENTER", "SHOPPING", "RETAIL", "ESTATE", "HIGH STREET",
@@ -145,55 +167,138 @@ object ReceiptParser {
         val pence: Int,
     )
 
-    fun parse(rawText: String): ParsedReceipt {
-        val rawLines = rawText.lines()
+    /** An extracted item plus where it came from, for reconciliation. */
+    private data class ExtractedItem(
+        val line: ReceiptLine,
+        val index: Int,
+        val suspect: Boolean,
+    )
+
+    fun parse(rawText: String): ParsedReceipt =
+        parseRows(rawText.lines(), rawText)
+
+    /**
+     * Parses visual rows reconstructed from OCR bounding boxes
+     * (see OcrRowReconstructor). [rawTextForStorage] is kept
+     * verbatim on the saved receipt — the capture screen passes
+     * reconstructed rows plus ML Kit's original text, so both
+     * survive for later matching/cleanup.
+     */
+    fun parseRows(rows: List<String>, rawTextForStorage: String): ParsedReceipt {
+        val rawLines = rows
             .map { it.trim() }
             .filter { it.isNotEmpty() }
 
         val consumed = mutableSetOf<Int>()
 
-        // --- Shop (first ~6 lines) ---
+        // --- Shop (header, else website/loyalty evidence) ---
         val (shop, shopIndex) = findShop(rawLines)
         if (shopIndex >= 0) consumed.add(shopIndex)
 
-        // --- Total ---
-        val total = findTotal(rawLines, consumed)
-        if (total != null) {
-            consumed.add(total.index)
-            consumed.add(total.consumedIndex)
+        // --- Total + items, reconciled against each other ---
+        // Try every total candidate: the interpretation whose
+        // items add up to the total wins over wording tier
+        // alone, so a mispaired price or a cash amount cannot
+        // quietly become the total (or an item).
+        val candidates = findTotalCandidates(rawLines, consumed)
+        var bestTotal: TotalCandidate? = null
+        var bestItems: List<ExtractedItem> = emptyList()
+        var bestScore = Int.MIN_VALUE
+        for (candidate in candidates) {
+            val items = reconcile(
+                extractItems(rawLines, consumed + candidate.index + candidate.consumedIndex, candidate),
+                candidate.pence,
+            )
+            val sum = items.sumOf { it.line.pricePence ?: 0 }
+            val score = when {
+                items.isNotEmpty() && sum == candidate.pence -> 1000
+                items.isNotEmpty() && kotlin.math.abs(sum - candidate.pence) <= 5 -> 500
+                else -> 0
+            } + candidate.tier * 10 + candidate.index
+            if (score > bestScore) {
+                bestScore = score
+                bestTotal = candidate
+                bestItems = items
+            }
         }
-        // Items live before the total; everything after it is
-        // payment, loyalty promo and footer.
+        if (bestTotal == null) {
+            // No total label read at all. If the items add up
+            // exactly to a lone amount printed after them, that
+            // amount is almost certainly the total whose label
+            // OCR split away — adopt it and consume that row so
+            // it cannot also appear as an item.
+            val items = extractItems(rawLines, consumed, null)
+            val sum = items.sumOf { it.line.pricePence ?: 0 }
+            val inferred = if (items.isNotEmpty() && sum > 0) {
+                rawLines.indices
+                    .filter { it !in consumed && it > (items.maxOfOrNull { item -> item.index } ?: -1) }
+                    .firstOrNull { index ->
+                        val prices = findPrices(rawLines[index])
+                        prices.lastOrNull()?.pence == sum &&
+                            cleanItemText(
+                                rawLines[index].substring(0, prices.last().range.first),
+                            ).count { it.isLetter() } < 2
+                    }
+            } else {
+                null
+            }
+            bestItems = items
+            if (inferred != null) {
+                bestTotal = TotalCandidate(tier = 0, index = inferred, consumedIndex = inferred, pence = sum)
+            }
+        }
+
+        return ParsedReceipt(
+            shop = shop,
+            date = findDate(rawTextForStorage),
+            totalPence = bestTotal?.pence,
+            lines = bestItems.map { it.line }.take(MAX_LINES),
+            rawText = rawTextForStorage,
+        )
+    }
+
+    /**
+     * Items are priced rows before the total (everything after
+     * it is payment, loyalty promo and footer). A price-only
+     * row pairs only with an item-like name on the immediately
+     * preceding row or two — row reconstruction has already
+     * rejoined true columns, so a long queue of waiting names
+     * is header noise, not items (v1.2: that queue is exactly
+     * how "SWedon" and the VAT line acquired item prices).
+     */
+    private fun extractItems(
+        rawLines: List<String>,
+        consumed: Set<Int>,
+        total: TotalCandidate?,
+    ): List<ExtractedItem> {
         val itemCutoff = if (total != null && total.index >= 2) {
             total.index
         } else {
             rawLines.size
         }
-
-        // --- Items: priced lines only ---
-        val itemLines = mutableListOf<ReceiptLine>()
-        // Unpriced item-like names waiting for a price-only line
-        // (column-split OCR: name line, then price line).
-        val pendingNames = ArrayDeque<String>()
+        val items = mutableListOf<ExtractedItem>()
+        var pendingName: String? = null
+        var pendingIndex = -1
 
         for (index in rawLines.indices) {
             if (index >= itemCutoff) break
             if (index in consumed) continue
             val line = rawLines[index]
             val norm = normWords(line)
-            val prices = findPrices(line)
-            val lastPrice = prices.lastOrNull()
+            val lastPrice = findPrices(line).lastOrNull()
 
             if (lastPrice == null) {
-                // No price: only remember it as a possible item
-                // name for a following price-only line.
                 if (isItemLikeName(line, norm, index)) {
-                    pendingNames.addLast(cleanItemText(line))
+                    pendingName = cleanItemText(line)
+                    pendingIndex = index
+                } else {
+                    pendingName = null
                 }
                 continue
             }
 
             val textPart = cleanItemText(line.substring(0, lastPrice.range.first))
+            val waitingName = pendingName
             val isDiscount = lastPrice.pence < 0 &&
                 discountPhrases.any { containsPhrase(norm, it) } &&
                 !containsPhrase(norm, "CHANGE") &&
@@ -201,37 +306,85 @@ object ReceiptParser {
 
             when {
                 isDiscount && textPart.count { it.isLetter() } >= 2 -> {
-                    itemLines.add(ReceiptLine(text = textPart, pricePence = lastPrice.pence))
-                    pendingNames.clear()
+                    items.add(
+                        ExtractedItem(
+                            ReceiptLine(text = textPart, pricePence = lastPrice.pence),
+                            index,
+                            suspect = false,
+                        ),
+                    )
                 }
                 isAdminLine(line, norm, index) -> {
-                    // Payment/admin/header line with a price on it:
-                    // not shopping. Orphan names before it are
-                    // header noise, not items.
-                    pendingNames.clear()
+                    // Payment/admin/header row with a price on
+                    // it (cash tendered/due included): never an
+                    // item, whatever price got paired with it.
                 }
                 textPart.count { it.isLetter() } >= 2 -> {
-                    itemLines.add(ReceiptLine(text = textPart, pricePence = lastPrice.pence))
-                    pendingNames.clear()
+                    items.add(
+                        ExtractedItem(
+                            ReceiptLine(text = textPart, pricePence = lastPrice.pence),
+                            index,
+                            suspect = isSuspectItem(textPart, lastPrice.pence, total),
+                        ),
+                    )
                 }
-                pendingNames.isNotEmpty() -> {
-                    // Price-only line: pair with the earliest
-                    // waiting item name (reading order).
-                    val name = pendingNames.removeFirst()
-                    itemLines.add(ReceiptLine(text = name, pricePence = lastPrice.pence))
+                waitingName != null && index - pendingIndex <= 2 -> {
+                    items.add(
+                        ExtractedItem(
+                            ReceiptLine(text = waitingName, pricePence = lastPrice.pence),
+                            pendingIndex,
+                            suspect = isSuspectItem(waitingName, lastPrice.pence, total),
+                        ),
+                    )
                 }
-                // else: a lone price with no name — drop it rather
-                // than inventing an item.
+                // else: a lone price with no nearby name — drop
+                // it rather than inventing an item. This is what
+                // keeps total/cash amounts out of the item list
+                // when their labels OCR onto another row.
+            }
+            pendingName = null
+        }
+        return items
+    }
+
+    /** Header-like text, or a price no single item should carry. */
+    private fun isSuspectItem(text: String, pence: Int, total: TotalCandidate?): Boolean {
+        val norm = normWords(text)
+        if (headerPhrases.any { containsPhrase(norm, it) }) return true
+        if (adminPhrases.any { containsPhrase(norm, it) }) return true
+        if (total != null && pence >= total.pence && total.pence > 0) return true
+        return false
+    }
+
+    /**
+     * If items overshoot the total, try dropping up to three
+     * suspect items (header fragments, total/cash amounts that
+     * slipped in as items) — but only when dropping them makes
+     * the items add up to the total exactly. Otherwise the
+     * list is left untouched for the review screen.
+     */
+    private fun reconcile(items: List<ExtractedItem>, totalPence: Int): List<ExtractedItem> {
+        val sum = items.sumOf { it.line.pricePence ?: 0 }
+        if (sum == totalPence || sum < totalPence) return items
+        val suspects = items.filter { it.suspect }
+        if (suspects.isEmpty()) return items
+        val excess = sum - totalPence
+        // Small search: subsets of up to 3 suspects.
+        for (size in 1..minOf(3, suspects.size)) {
+            val combo = IntArray(size) { it }
+            while (true) {
+                val chosen = combo.map { suspects[it] }
+                if (chosen.sumOf { it.line.pricePence ?: 0 } == excess) {
+                    return items - chosen.toSet()
+                }
+                var pos = size - 1
+                while (pos >= 0 && combo[pos] == suspects.size - size + pos) pos--
+                if (pos < 0) break
+                combo[pos]++
+                for (k in pos + 1 until size) combo[k] = combo[k - 1] + 1
             }
         }
-
-        return ParsedReceipt(
-            shop = shop,
-            date = findDate(rawText),
-            totalPence = total?.pence,
-            lines = itemLines.take(MAX_LINES),
-            rawText = rawText,
-        )
+        return items
     }
 
     // ---- Shop ----------------------------------------------------
@@ -243,6 +396,33 @@ object ReceiptParser {
             for ((canonical, aliases) in knownShops) {
                 if (aliases.any { aliasMatches(norm, it) }) {
                     return canonical to index
+                }
+            }
+        }
+        // Header logo unreadable (v1.2: "M&S" garbled away):
+        // website and loyalty lines anywhere on the receipt are
+        // strong shop evidence — marksandspencer.com / Sparks
+        // for M&S, clubcard for Tesco, nectar for Sainsbury's,
+        // and any known shop name in a www./.com line.
+        for (index in rawLines.indices) {
+            val norm = normWords(rawLines[index])
+            val squashed = norm.replace(" ", "")
+            when {
+                squashed.contains("MARKSANDSPENCER") ||
+                    containsPhrase(norm, "SPARKS") -> return "M&S" to index
+                containsPhrase(norm, "CLUBCARD") -> return "Tesco" to index
+                containsPhrase(norm, "NECTAR") -> return "Sainsbury's" to index
+            }
+            if (containsPhrase(norm, "WWW") || squashed.contains("COM") ||
+                squashed.contains("COUK")
+            ) {
+                for ((canonical, aliases) in knownShops) {
+                    if (aliases.any { alias ->
+                            alias.length >= 4 && squashed.contains(alias.replace(" ", ""))
+                        }
+                    ) {
+                        return canonical to index
+                    }
                 }
             }
         }
@@ -306,10 +486,17 @@ object ReceiptParser {
 
     // ---- Total ---------------------------------------------------
 
-    private fun findTotal(
+    /**
+     * Every plausible total, for reconciliation scoring in
+     * [parseRows]. The amount may be on the label row itself
+     * (normal after row reconstruction) or on an adjacent
+     * price-only row when OCR split label and amount into
+     * different blocks.
+     */
+    private fun findTotalCandidates(
         rawLines: List<String>,
         consumed: Set<Int>,
-    ): TotalCandidate? {
+    ): List<TotalCandidate> {
         val candidates = mutableListOf<TotalCandidate>()
         for (index in rawLines.indices) {
             if (index in consumed) continue
@@ -323,31 +510,28 @@ object ReceiptParser {
                 candidates.add(TotalCandidate(tier, index, index, sameLine.pence))
                 continue
             }
-            // Amount on the following line, if that line is just
-            // a price (or a price with total wording).
-            val next = index + 1
-            if (next < rawLines.size && next !in consumed) {
-                val nextPrices = findPrices(rawLines[next])
-                val nextText = cleanItemText(
-                    rawLines[next].substring(
-                        0,
-                        nextPrices.lastOrNull()?.range?.first ?: rawLines[next].length,
-                    ),
+            // Amount on an adjacent row (next row first, then
+            // the row before, then two rows down), if that row
+            // is just a price. A priced item row is never
+            // stolen as the total amount.
+            for (adjacent in listOf(index + 1, index - 1, index + 2)) {
+                if (adjacent !in rawLines.indices || adjacent in consumed) continue
+                val adjacentPrices = findPrices(rawLines[adjacent])
+                val adjacentPrice = adjacentPrices.lastOrNull() ?: continue
+                val adjacentText = cleanItemText(
+                    rawLines[adjacent].substring(0, adjacentPrice.range.first),
                 )
-                val nextPrice = nextPrices.lastOrNull()
-                if (nextPrice != null && nextPrice.pence > 0 &&
-                    nextText.count { it.isLetter() } < 2
+                if (adjacentPrice.pence > 0 &&
+                    adjacentText.count { it.isLetter() } < 2
                 ) {
-                    candidates.add(TotalCandidate(tier, index, next, nextPrice.pence))
+                    candidates.add(
+                        TotalCandidate(tier, index, adjacent, adjacentPrice.pence),
+                    )
+                    break
                 }
             }
         }
-        if (candidates.isEmpty()) return null
-        // Strongest wording wins; within a tier the last one wins
-        // (receipts print the real total near the end, after any
-        // subtotal-style lines, which are excluded anyway).
-        val bestTier = candidates.maxOf { it.tier }
-        return candidates.filter { it.tier == bestTier }.last()
+        return candidates
     }
 
     /**
@@ -390,7 +574,7 @@ object ReceiptParser {
 
     private fun isAdminLine(line: String, norm: String, index: Int): Boolean {
         if (adminPhrases.any { containsPhrase(norm, it) }) return true
-        if (index < 8 && headerPhrases.any { containsPhrase(norm, it) }) return true
+        if (headerPhrases.any { containsPhrase(norm, it) }) return true
         if (postcode.find(line.uppercase()) != null) return true
         if (numericDate.find(line) != null) return true
         if (timeOfDay.find(line) != null && line.count { it.isLetter() } < 6) return true
@@ -445,7 +629,12 @@ object ReceiptParser {
      * tokens (prices, quantities) are left alone.
      */
     private fun normWords(line: String): String =
-        line.uppercase()
+        // Strip diacritics first: real OCR read "VAT" as "VÂT",
+        // which used to split into "V T" and slip past every
+        // admin-phrase check (v1.2).
+        Normalizer.normalize(line, Normalizer.Form.NFD)
+            .replace(Regex("""\p{Mn}+"""), "")
+            .uppercase()
             .replace(Regex("""[^A-Z0-9]+"""), " ")
             .trim()
             .split(' ')

@@ -56,10 +56,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import com.firat.groceryscanner.data.OcrRowReconstructor
 import com.firat.groceryscanner.data.ReceiptParser
 import com.firat.groceryscanner.model.Receipt
 import com.firat.groceryscanner.model.ReceiptLine
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.time.Instant
@@ -309,6 +311,58 @@ private fun ReceiptListContent(
     }
 }
 
+/**
+ * ML Kit's plain text is column-ordered on receipts (codes,
+ * then names, then prices), which mispaired every name and
+ * price on Firat's M&S retest. So collect every OCR element
+ * with its bounding box, rebuild the visual rows, and parse
+ * those. Both the reconstructed rows and ML Kit's original
+ * text are stored as the receipt's raw text. Falls back to
+ * plain-text parsing if no bounding boxes are available.
+ */
+private fun parseVisionText(visionText: Text): ReceiptParser.ParsedReceipt {
+    val fragments = mutableListOf<OcrRowReconstructor.Fragment>()
+    for (block in visionText.textBlocks) {
+        for (line in block.lines) {
+            val elements = line.elements
+            if (elements.isEmpty()) {
+                line.boundingBox?.let { box ->
+                    fragments.add(
+                        OcrRowReconstructor.Fragment(
+                            text = line.text,
+                            left = box.left,
+                            top = box.top,
+                            right = box.right,
+                            bottom = box.bottom,
+                        ),
+                    )
+                }
+            } else {
+                for (element in elements) {
+                    element.boundingBox?.let { box ->
+                        fragments.add(
+                            OcrRowReconstructor.Fragment(
+                                text = element.text,
+                                left = box.left,
+                                top = box.top,
+                                right = box.right,
+                                bottom = box.bottom,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+    val rows = OcrRowReconstructor.reconstruct(fragments)
+    if (rows.isEmpty()) {
+        return ReceiptParser.parse(visionText.text)
+    }
+    val storedRawText = rows.joinToString("\n") +
+        "\n--- ML Kit original text ---\n" + visionText.text
+    return ReceiptParser.parseRows(rows, storedRawText)
+}
+
 // ---- Capture ------------------------------------------------------------
 
 @Composable
@@ -415,7 +469,7 @@ private fun ReceiptCaptureContent(
                     recognizer.process(input)
                         .addOnSuccessListener { visionText ->
                             reading = false
-                            onRead(ReceiptParser.parse(visionText.text))
+                            onRead(parseVisionText(visionText))
                         }
                         .addOnFailureListener {
                             reading = false

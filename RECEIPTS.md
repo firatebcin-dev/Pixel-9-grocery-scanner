@@ -46,6 +46,52 @@ asked to go back and forth between the pages.
   the exact M&S shape above: shop "M&S", total £24.30, date
   2026-12-14, exactly 9 items, header/cash/promo/footer out.
 
+## v1.2 fix — 0.6.2 / versionCode 10 (2026-12-15)
+
+Firat retested the same M&S receipt on 0.6.1: date correct,
+but shop "Unknown shop", no total, and items misaligned —
+header fragments ("SWedon", the VAT line, "Items: 9",
+"4 Queens Road") paired with item prices, names paired with
+prices shifted by several rows, total/cash amounts (£24.30,
+£25.00, £0.70) appearing as item prices, last items missing.
+
+Cause: ML Kit's plain text is column-ordered on receipts
+(codes, then names with header/footer mixed in, then
+prices), and the parser assumed reading-order lines. The
+synthetic tests passed because they were already in reading
+order.
+
+- **Row reconstruction** (`OcrRowReconstructor`): the capture
+  screen now takes every ML Kit element with its bounding
+  box, groups fragments into visual rows by vertical
+  centre/overlap (tolerance relative to line height, so a
+  slight tilt still groups), sorts rows top-to-bottom and
+  fragments left-to-right, and parses those rows. Both the
+  reconstructed rows and ML Kit's original text are stored
+  as the receipt's raw text. Plain-text parsing remains the
+  fallback if no bounding boxes are available.
+- **Parser hardening** for garbled real output: diacritics
+  stripped before matching ("VÂT" -> "VAT", which previously
+  slipped past admin checks); header/address fragments can
+  never become items; a price-only row pairs only with a
+  name on the immediately preceding row or two (the old
+  waiting-name queue is what gave header fragments prices);
+  shop evidence also comes from website/loyalty lines
+  (marksandspencer.com or Sparks -> M&S, Clubcard -> Tesco,
+  Nectar -> Sainsbury's) when the header logo is unreadable;
+  the total amount may sit on an adjacent row to its
+  "Balance to Pay" label; cash tendered/due amounts are
+  excluded; and when several total candidates exist, the
+  one the items actually add up to wins (suspect items are
+  only dropped when dropping them reconciles exactly).
+- Sanity-checked by mirroring row reconstruction **and** the
+  parser in Python against a simulated column-order OCR
+  fixture of the exact M&S receipt (all codes, then names,
+  then prices, with bounding boxes and a slight tilt, logo
+  garbled): shop M&S, date 2026-12-14, total £24.30, exactly
+  9 items summing to £24.30. Split-label total and the
+  Tesco/Sainsbury's/Aldi synthetic cases still pass.
+
 ## What it does
 
 - **Receipts** in the bottom navigation bar (or the Receipts
