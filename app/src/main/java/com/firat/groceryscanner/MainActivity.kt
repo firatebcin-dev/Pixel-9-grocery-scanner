@@ -201,7 +201,6 @@ class MainActivity : ComponentActivity() {
                             viewModel = stockViewModel,
                             rules = snapshot!!.rules,
                             onStartScanning = startScanning,
-                            onOpenReceipts = { navigate(Screen.RECEIPTS) },
                             modifier = Modifier.padding(padding),
                         )
                     }

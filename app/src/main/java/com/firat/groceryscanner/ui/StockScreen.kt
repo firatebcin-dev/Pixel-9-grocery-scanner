@@ -5,10 +5,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
@@ -51,7 +49,6 @@ fun StockScreen(
     rules: List<LocationRule>,
     modifier: Modifier = Modifier,
     onStartScanning: (() -> Unit)? = null,
-    onOpenReceipts: (() -> Unit)? = null,
 ) {
     LazyColumn(modifier = modifier.padding(16.dp)) {
         item {
@@ -76,17 +73,8 @@ fun StockScreen(
                     Text("Start scanning", style = MaterialTheme.typography.titleLarge)
                 }
             }
-            if (onOpenReceipts != null) {
-                Spacer(modifier = Modifier.height(8.dp))
-                OutlinedButton(
-                    onClick = onOpenReceipts,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(56.dp),
-                ) {
-                    Text("Receipts", style = MaterialTheme.typography.titleLarge)
-                }
-            }
+            // No Receipts button here: the bottom navigation
+            // (Stock / Scan / Receipts) already covers it.
             viewModel.statusMessage?.let { message ->
                 Text(
                     message,
