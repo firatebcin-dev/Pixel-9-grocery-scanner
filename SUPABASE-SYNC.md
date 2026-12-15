@@ -1,4 +1,4 @@
-# Supabase live sync (0.7.0, cleaned pull-back 0.7.1)
+# Supabase live sync (0.7.0, cleaned pull-back 0.7.1, server deletions 0.7.2)
 
 Schema: `supabase/schema.sql` (already created in the project).
 RLS is authenticated-only on every table.
@@ -28,6 +28,16 @@ runs fully offline exactly as before.
   resurrected). Existing rows are overwritten only when the
   server `updated_at` is newer than the last successful sync.
   First sync never overwrites existing local rows.
+- Server deletions flow back (0.7.2): sync pulls before it
+  pushes. A stock item or receipt soft-deleted on the server
+  (`deleted_at` set, `updated_at` newer than the last sync)
+  is removed from the local store on pull and its id recorded
+  in the local deleted set. Push then re-sends it only as a
+  tombstone. Pull hands every server-deleted id it saw to
+  push, which never pushes such an id as a live row
+  (`deleted_at=null`) even if the timing guard kept the local
+  copy this round (e.g. first sync); the tombstone push bumps
+  `updated_at`, so the next pull removes the local copy.
 - Cleaned receipt lines flow back (0.7.1): `cleaned_name`,
   `cleaned_brand`, `cleaned_category`, `pack_size` and
   `confidence` merge into existing local receipts by `line_no`

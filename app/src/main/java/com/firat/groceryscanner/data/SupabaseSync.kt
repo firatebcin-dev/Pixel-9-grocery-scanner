@@ -71,6 +71,14 @@ import java.util.concurrent.TimeUnit
  *   with cleaning done against the old text.
  * - Deleted stock/receipts push deleted_at (soft delete);
  *   used-up stock pushes status='finished'.
+ * - Server deletions flow back (0.7.2): a stock/receipt row
+ *   soft-deleted on the server since the last sync is removed
+ *   locally on pull and its id remembered as a tombstone, so
+ *   the push that follows cannot resurrect it. Pull also
+ *   records every server-deleted id it sees and hands them to
+ *   push, which re-pushes those ids as tombstones even when
+ *   the timing guard above kept the local copy this round
+ *   (e.g. first sync) — push never clears a server deleted_at.
  * - Any failure leaves local data untouched and is reported in
  *   the sync status line; scanning/editing never blocks on sync.
  */
@@ -209,8 +217,12 @@ class SupabaseSync(
                 val startedAt = Instant.now()
                 try {
                     val token = ensureAccessToken()
-                    val changed = pull(token)
-                    push(token)
+                    // Pull strictly before push: server deletions
+                    // land locally (and as tombstones) first, so
+                    // push cannot resurrect them.
+                    val pullResult = pull(token)
+                    push(token, pullResult)
+                    val changed = pullResult.changed
                     prefs.edit().putString(KEY_LAST_SYNC, startedAt.toString()).apply()
                     _state.value = _state.value.copy(
                         busy = false,
@@ -227,9 +239,21 @@ class SupabaseSync(
         }
     }
 
-    /** Returns true when local stores gained/changed rows. */
-    private suspend fun pull(token: String): Boolean {
+    /**
+     * Outcome of a pull: whether local stores changed, plus every
+     * server-deleted stock/receipt id seen, so the following push
+     * can re-push them as tombstones instead of resurrecting them.
+     */
+    private data class PullResult(
+        val changed: Boolean,
+        val serverDeletedStockIds: Set<Long>,
+        val serverDeletedReceiptIds: Set<Long>,
+    )
+
+    private suspend fun pull(token: String): PullResult {
         var changed = false
+        val serverDeletedStockIds = mutableSetOf<Long>()
+        val serverDeletedReceiptIds = mutableSetOf<Long>()
         val lastSync = parseInstant(prefs.getString(KEY_LAST_SYNC, null))
         val snapshot = repository.load()
         val localStock = (snapshot.activeItems + snapshot.finishedItems)
@@ -238,8 +262,14 @@ class SupabaseSync(
         val stockRows = getArray(token, "stock_items?select=*")
         for (i in 0 until stockRows.length()) {
             val row = stockRows.getJSONObject(i)
-            val item = stockItemFromRow(row) ?: continue
             val deleted = !row.isNull("deleted_at")
+            // Record the deletion even if the row itself does not
+            // parse into a StockItem, so push cannot resurrect it.
+            if (deleted) {
+                row.optString("client_id").toLongOrNull()
+                    ?.let { serverDeletedStockIds += it }
+            }
+            val item = stockItemFromRow(row) ?: continue
             val serverUpdated = parseInstant(row.optString("updated_at"))
             val local = localStock[item.id]
             when {
@@ -282,7 +312,23 @@ class SupabaseSync(
         for (i in 0 until receiptRows.length()) {
             val row = receiptRows.getJSONObject(i)
             val clientId = row.optString("client_id").toLongOrNull() ?: continue
-            if (!row.isNull("deleted_at")) continue
+            if (!row.isNull("deleted_at")) {
+                serverDeletedReceiptIds += clientId
+                // Mirror stock deletion: a receipt soft-deleted on
+                // the server since the last sync is removed from
+                // the local store. ReceiptStore.remove also records
+                // the id in the local deleted set, so the push
+                // below re-sends the tombstone rather than
+                // resurrecting the receipt with deleted_at=null.
+                val serverUpdated = parseInstant(row.optString("updated_at"))
+                if (lastSync != null && serverUpdated != null &&
+                    serverUpdated.isAfter(lastSync)
+                ) {
+                    if (clientId in localReceipts) changed = true
+                    receiptStore.remove(clientId)
+                }
+                continue
+            }
             if (clientId in deletedReceiptIds) continue
             val receipt = Receipt(
                 id = clientId,
@@ -342,28 +388,52 @@ class SupabaseSync(
                 }
             }
         }
-        return changed
+        return PullResult(changed, serverDeletedStockIds, serverDeletedReceiptIds)
     }
 
-    private suspend fun push(token: String) {
+    private suspend fun push(token: String, pullResult: PullResult) {
         val now = Instant.now().toString()
         val snapshot = repository.load()
         val deletedIds = repository.deletedItemIds()
 
-        val stockArray = JSONArray()
+        // One row per client_id (a duplicate in a single upsert
+        // would fail in Postgres), finished/deleted winning over
+        // active. An id the server has soft-deleted is always
+        // pushed back as a finished tombstone with deleted_at
+        // set — even if it is still active locally because the
+        // pull timing guard kept it this round — so push can
+        // never resurrect a server deletion by clearing
+        // deleted_at. The bumped updated_at then lets the next
+        // pull remove the local copy.
+        val stockRowsById = linkedMapOf<Long, JSONObject>()
         for (item in snapshot.activeItems) {
-            stockArray.put(stockRow(item, now, deletedAt = null))
+            stockRowsById[item.id] = if (item.id in pullResult.serverDeletedStockIds) {
+                stockRow(
+                    item.copy(status = "finished", quantity = 0.0),
+                    now,
+                    deletedAt = now,
+                )
+            } else {
+                stockRow(item, now, deletedAt = null)
+            }
         }
         for (item in snapshot.finishedItems) {
-            stockArray.put(
-                stockRow(
-                    item.copy(status = "finished"),
-                    now,
-                    deletedAt = if (item.id in deletedIds) now else null,
-                ),
+            stockRowsById[item.id] = stockRow(
+                item.copy(status = "finished"),
+                now,
+                deletedAt = if (
+                    item.id in deletedIds ||
+                    item.id in pullResult.serverDeletedStockIds
+                ) {
+                    now
+                } else {
+                    null
+                },
             )
         }
-        if (stockArray.length() > 0) {
+        if (stockRowsById.isNotEmpty()) {
+            val stockArray = JSONArray()
+            stockRowsById.values.forEach { stockArray.put(it) }
             upsert(token, "stock_items", "client_id", stockArray)
         }
 
@@ -395,12 +465,24 @@ class SupabaseSync(
             upsert(token, "stock_events", "client_id", array)
         }
 
-        pushReceipts(token, now)
+        pushReceipts(token, now, pullResult.serverDeletedReceiptIds)
     }
 
-    private fun pushReceipts(token: String, now: String) {
+    private fun pushReceipts(
+        token: String,
+        now: String,
+        serverDeletedReceiptIds: Set<Long>,
+    ) {
+        // A receipt the server has soft-deleted is never pushed
+        // back as a live row (deleted_at=null), even if it is
+        // still in the local store because the pull timing guard
+        // kept it this round; it goes up only as a tombstone.
+        // The bumped updated_at then lets the next pull remove
+        // the local copy. Normally pull has already removed it
+        // and recorded the id in the local deleted set.
         val receipts = receiptStore.load()
-        val deletedIds = receiptStore.loadDeletedIds()
+            .filterNot { it.id in serverDeletedReceiptIds }
+        val deletedIds = receiptStore.loadDeletedIds() + serverDeletedReceiptIds
         if (receipts.isEmpty() && deletedIds.isEmpty()) return
 
         val array = JSONArray()

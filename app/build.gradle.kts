@@ -13,8 +13,8 @@ android {
         applicationId = "com.firat.groceryscanner"
         minSdk = 29
         targetSdk = 34
-        versionCode = 14
-        versionName = "0.7.1"
+        versionCode = 15
+        versionName = "0.7.2"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // Supabase config injected at build time from the
         // environment (GitHub Actions secrets SUPABASE_URL /
