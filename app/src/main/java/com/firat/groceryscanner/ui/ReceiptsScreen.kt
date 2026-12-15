@@ -115,11 +115,35 @@ fun ReceiptsScreen(
     var draftNotes by rememberSaveable { mutableStateOf("") }
     val draftLines = rememberSaveable(
         saver = listSaver<androidx.compose.runtime.snapshots.SnapshotStateList<DraftLine>, String>(
-            save = { lines -> lines.flatMap { listOf(it.text, it.priceText) } },
+            save = { lines ->
+                lines.flatMap {
+                    listOf(
+                        it.text,
+                        it.priceText,
+                        it.cleanedName ?: "",
+                        it.cleanedBrand ?: "",
+                        it.cleanedCategory ?: "",
+                        it.packSize ?: "",
+                        it.confidence?.toString() ?: "",
+                    )
+                }
+            },
             restore = { saved ->
                 mutableStateListOf<DraftLine>().apply {
-                    saved.chunked(2).forEach { pair ->
-                        add(DraftLine(pair[0], pair.getOrElse(1) { "" }))
+                    saved.chunked(7).forEach { fields ->
+                        fun field(index: Int): String? =
+                            fields.getOrElse(index) { "" }.takeIf { it.isNotEmpty() }
+                        add(
+                            DraftLine(
+                                text = fields.getOrElse(0) { "" },
+                                priceText = fields.getOrElse(1) { "" },
+                                cleanedName = field(2),
+                                cleanedBrand = field(3),
+                                cleanedCategory = field(4),
+                                packSize = field(5),
+                                confidence = field(6)?.toDoubleOrNull(),
+                            ),
+                        )
                     }
                 }
             },
@@ -161,6 +185,11 @@ fun ReceiptsScreen(
                         DraftLine(
                             text = line.text,
                             priceText = line.pricePence?.let { formatPounds(it) } ?: "",
+                            cleanedName = line.cleanedName,
+                            cleanedBrand = line.cleanedBrand,
+                            cleanedCategory = line.cleanedCategory,
+                            packSize = line.packSize,
+                            confidence = line.confidence,
                         )
                     },
                 )
@@ -193,6 +222,11 @@ fun ReceiptsScreen(
                                 ReceiptLine(
                                     text = line.text.trim(),
                                     pricePence = parsePounds(line.priceText),
+                                    cleanedName = line.cleanedName,
+                                    cleanedBrand = line.cleanedBrand,
+                                    cleanedCategory = line.cleanedCategory,
+                                    packSize = line.packSize,
+                                    confidence = line.confidence,
                                 )
                             },
                         rawText = draftRawText.ifBlank { null },
@@ -228,7 +262,17 @@ fun ReceiptsScreen(
 
 private enum class ReceiptsMode { LIST, CAPTURE, REVIEW, DETAIL }
 
-private data class DraftLine(val text: String, val priceText: String)
+private data class DraftLine(
+    val text: String,
+    val priceText: String,
+    // Cleaned fields (0.7.1) ride along if present; fresh OCR
+    // drafts have none until Muse cleans the saved receipt.
+    val cleanedName: String? = null,
+    val cleanedBrand: String? = null,
+    val cleanedCategory: String? = null,
+    val packSize: String? = null,
+    val confidence: Double? = null,
+)
 
 // ---- List ---------------------------------------------------------------
 
@@ -747,12 +791,30 @@ private fun ReceiptReviewContent(
                     .padding(vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                OutlinedTextField(
-                    value = line.text,
-                    onValueChange = { lines[index] = line.copy(text = it) },
-                    singleLine = true,
-                    modifier = Modifier.weight(1f),
-                )
+                Column(modifier = Modifier.weight(1f)) {
+                    // Raw text stays editable; cleaned name (when
+                    // Muse has identified the product) shows as
+                    // the primary label above it.
+                    line.cleanedName?.takeIf { it.isNotBlank() }?.let { cleaned ->
+                        Text(
+                            cleaned,
+                            style = MaterialTheme.typography.bodyLarge,
+                        )
+                        cleanedSubtitle(line.cleanedBrand, line.packSize)?.let {
+                            Text(
+                                it,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = line.text,
+                        onValueChange = { lines[index] = line.copy(text = it) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
                 Spacer(modifier = Modifier.width(8.dp))
                 OutlinedTextField(
                     value = line.priceText,
@@ -830,11 +892,36 @@ private fun ReceiptDetailContent(
                     .fillMaxWidth()
                     .padding(vertical = 4.dp),
             ) {
-                Text(
-                    line.text,
-                    style = MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.weight(1f),
-                )
+                Column(modifier = Modifier.weight(1f)) {
+                    val cleaned = line.cleanedName?.takeIf { it.isNotBlank() }
+                    if (cleaned != null) {
+                        // Cleaned product name primary, raw receipt
+                        // text kept as a smaller subtitle.
+                        Text(
+                            cleaned,
+                            style = MaterialTheme.typography.bodyLarge,
+                        )
+                        cleanedSubtitle(line.cleanedBrand, line.packSize)?.let {
+                            Text(
+                                it,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (!cleaned.equals(line.text, ignoreCase = true)) {
+                            Text(
+                                line.text,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    } else {
+                        Text(
+                            line.text,
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                }
                 line.pricePence?.let { price ->
                     Text(
                         "£" + formatPounds(price),
@@ -861,6 +948,14 @@ private fun ReceiptDetailContent(
         }
     }
 }
+
+/** "Brand • pack size" subtitle for a cleaned line, if either
+ *  is present. */
+private fun cleanedSubtitle(brand: String?, packSize: String?): String? =
+    listOfNotNull(
+        brand?.takeIf { it.isNotBlank() },
+        packSize?.takeIf { it.isNotBlank() },
+    ).joinToString("  •  ").takeIf { it.isNotEmpty() }
 
 // ---- Money helpers --------------------------------------------------------
 

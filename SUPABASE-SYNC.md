@@ -1,4 +1,4 @@
-# Supabase live sync (0.7.0)
+# Supabase live sync (0.7.0, cleaned pull-back 0.7.1)
 
 Schema: `supabase/schema.sql` (already created in the project).
 RLS is authenticated-only on every table.
@@ -28,5 +28,13 @@ runs fully offline exactly as before.
   resurrected). Existing rows are overwritten only when the
   server `updated_at` is newer than the last successful sync.
   First sync never overwrites existing local rows.
+- Cleaned receipt lines flow back (0.7.1): `cleaned_name`,
+  `cleaned_brand`, `cleaned_category`, `pack_size` and
+  `confidence` merge into existing local receipts by `line_no`
+  on every pull, applied only where the server `raw_text`
+  still matches the local raw text, so local raw edits are
+  never overwritten or mislabelled. The app shows the cleaned
+  name as primary with brand/pack size and the raw text as a
+  smaller subtitle; raw text stays editable on review.
 - Transport is Auth + PostgREST REST over OkHttp; no
   supabase-kt dependency.

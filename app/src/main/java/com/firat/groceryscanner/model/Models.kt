@@ -77,11 +77,23 @@ data class StockEvent(
 /**
  * One line read from a receipt: the item text as printed (editable
  * on the review screen) and its price, when one was found.
+ *
+ * Cleaned fields (0.7.1): Muse writes cleaned_* in Supabase
+ * (e.g. "SCOT SPARK 2L" -> Scottish sparkling water, 2L) and sync
+ * pulls them back here. All optional with defaults, so receipt
+ * JSON saved by older versions still decodes. The raw [text] is
+ * never replaced by the cleaned name; both are shown.
  */
 @Serializable
 data class ReceiptLine(
     val text: String,
     val pricePence: Int? = null,
+    val cleanedName: String? = null,
+    val cleanedBrand: String? = null,
+    val cleanedCategory: String? = null,
+    val packSize: String? = null,
+    /** 0.0–1.0 confidence in the cleaned identification, if set. */
+    val confidence: Double? = null,
 )
 
 /**

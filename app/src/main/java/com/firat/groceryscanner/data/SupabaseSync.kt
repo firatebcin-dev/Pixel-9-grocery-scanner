@@ -62,6 +62,13 @@ import java.util.concurrent.TimeUnit
  *   Receipt lines are replaced only when their raw text/prices
  *   actually differ from the server copy, so Muse's cleaned_*
  *   fields on unchanged receipts are never wiped by a sync.
+ * - Cleaned receipt data flows back (0.7.1): pull merges
+ *   cleaned_name/brand/category, pack_size and confidence into
+ *   existing local receipts by line_no, even when the raw lines
+ *   are unchanged. A line's cleaned fields are only applied
+ *   when the server raw_text still matches the local raw text,
+ *   so a local raw edit is never overwritten or mislabelled
+ *   with cleaning done against the old text.
  * - Deleted stock/receipts push deleted_at (soft delete);
  *   used-up stock pushes status='finished'.
  * - Any failure leaves local data untouched and is reported in
@@ -253,7 +260,9 @@ class SupabaseSync(
         val localReceipts = receiptStore.load().associateBy { it.id }
         val lineRows = getArray(
             token,
-            "receipt_lines?select=receipt_id,line_no,raw_text,price_pence&order=line_no.asc",
+            "receipt_lines?select=receipt_id,line_no,raw_text,price_pence," +
+                "cleaned_name,cleaned_brand,cleaned_category,pack_size,confidence" +
+                "&order=line_no.asc",
         )
         val linesByReceiptUuid = mutableMapOf<String, MutableList<ReceiptLine>>()
         for (i in 0 until lineRows.length()) {
@@ -262,6 +271,11 @@ class SupabaseSync(
             linesByReceiptUuid.getOrPut(uuid) { mutableListOf() } += ReceiptLine(
                 text = row.optString("raw_text"),
                 pricePence = if (row.isNull("price_pence")) null else row.optInt("price_pence"),
+                cleanedName = row.optNullableString("cleaned_name"),
+                cleanedBrand = row.optNullableString("cleaned_brand"),
+                cleanedCategory = row.optNullableString("cleaned_category"),
+                packSize = row.optNullableString("pack_size"),
+                confidence = row.optNullableDouble("confidence"),
             )
         }
         val receiptRows = getArray(token, "receipts?select=*")
@@ -286,10 +300,45 @@ class SupabaseSync(
                     receiptStore.add(receipt)
                     changed = true
                 }
-                lastSync != null && serverUpdated != null &&
-                    serverUpdated.isAfter(lastSync) && local != receipt -> {
-                    receiptStore.replace(receipt)
-                    changed = true
+                else -> {
+                    // Cleaned fields always merge (by line_no, raw
+                    // text must still match), even if nothing else
+                    // changed server-side. The rest of the server
+                    // copy only replaces local when it is newer
+                    // than the last sync AND the local raw lines
+                    // still match the server's — a local raw edit
+                    // is never overwritten by pull.
+                    val localRaw = local.lines.map { it.text to it.pricePence }
+                    val serverRaw = receipt.lines.map { it.text to it.pricePence }
+                    val merged = if (
+                        lastSync != null && serverUpdated != null &&
+                        serverUpdated.isAfter(lastSync) && localRaw == serverRaw
+                    ) {
+                        receipt
+                    } else {
+                        local.copy(
+                            lines = local.lines.mapIndexed { index, line ->
+                                val serverLine = receipt.lines.getOrNull(index)
+                                if (serverLine != null &&
+                                    serverLine.text.trim() == line.text.trim()
+                                ) {
+                                    line.copy(
+                                        cleanedName = serverLine.cleanedName,
+                                        cleanedBrand = serverLine.cleanedBrand,
+                                        cleanedCategory = serverLine.cleanedCategory,
+                                        packSize = serverLine.packSize,
+                                        confidence = serverLine.confidence,
+                                    )
+                                } else {
+                                    line
+                                }
+                            },
+                        )
+                    }
+                    if (merged != local) {
+                        receiptStore.replace(merged)
+                        changed = true
+                    }
                 }
             }
         }
@@ -412,6 +461,14 @@ class SupabaseSync(
                         .put("line_no", index + 1)
                         .put("raw_text", line.text)
                         .putNullable("price_pence", line.pricePence)
+                        // Preserve any cleaned data already pulled
+                        // to this phone if lines ever need reinserting
+                        // (e.g. server lines missing after a restore).
+                        .putNullable("cleaned_name", line.cleanedName)
+                        .putNullable("cleaned_brand", line.cleanedBrand)
+                        .putNullable("cleaned_category", line.cleanedCategory)
+                        .putNullable("pack_size", line.packSize)
+                        .putNullable("confidence", line.confidence)
                         .put("updated_at", now),
                 )
             }
@@ -632,6 +689,21 @@ class SupabaseSync(
     private fun JSONObject.putNullable(name: String, value: Any?): JSONObject {
         put(name, value ?: JSONObject.NULL)
         return this
+    }
+
+    private fun JSONObject.optNullableString(name: String): String? =
+        if (isNull(name)) null else optString(name).takeIf { it.isNotEmpty() }
+
+    /** PostgREST numeric usually arrives as a JSON number, but
+     *  tolerate a string form too. */
+    private fun JSONObject.optNullableDouble(name: String): Double? {
+        if (isNull(name)) return null
+        val value = opt(name)
+        return when (value) {
+            is Number -> value.toDouble()
+            is String -> value.toDoubleOrNull()
+            else -> null
+        }
     }
 
     companion object {
