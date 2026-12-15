@@ -86,6 +86,14 @@ class MainActivity : ComponentActivity() {
             history = history,
         )
         val receiptStore = ReceiptStore(applicationContext)
+        // 0.8.1 fresh start (Firat, 2026-12-15): clear stock,
+        // finished history, events and receipts from before
+        // 2026-12-15 out of the local stores before anything
+        // loads, so Stock and the Dashboard (food wastage
+        // included) start from that day. Idempotent and
+        // date-bounded; today's items are never touched.
+        repository.purgePreFreshStart()
+        receiptStore.purgeBefore(StockRepository.FRESH_START_DATE)
         // 0.7.0 live sync. No-op unless the build carries
         // Supabase config (CI secrets) and Firat is signed in;
         // local stores stay the immediate source of truth.

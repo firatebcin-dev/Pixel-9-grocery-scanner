@@ -119,6 +119,59 @@ class StockOverrides(context: Context) {
         prefs.edit().putStringSet(KEY_FINISHED, ids.map { it.toString() }.toSet()).apply()
     }
 
+    // ---- 0.8.1 fresh-start purge --------------------------------------
+    // Firat asked to clear everything in stock before 2026-12-15 and
+    // the dashboard food-wastage history with it. The purge drops the
+    // local copies but keeps the ids in the deleted set, so sync
+    // pushes/keeps tombstones and nothing resurrects.
+
+    /** Drop finished tombstone copies for [ids] (deleted ids are kept). */
+    fun removeFinishedItems(ids: Set<Long>) {
+        if (ids.isEmpty()) return
+        val all = loadFinishedItems().toMutableMap()
+        if (ids.none { all.remove(it) != null }) return
+        prefs.edit()
+            .putString(
+                KEY_FINISHED_ITEMS,
+                json.encodeToString(ListSerializer(StockItem.serializer()), all.values.toList()),
+            )
+            .apply()
+    }
+
+    /** Drop edited copies for [ids]. */
+    fun removeEditedItems(ids: Set<Long>) {
+        if (ids.isEmpty()) return
+        val all = loadEdited().toMutableMap()
+        if (ids.none { all.remove(it) != null }) return
+        persistEdited(all.values.toList())
+    }
+
+    /** Forget finished markers for [ids] (the items themselves are gone). */
+    fun clearFinishedIds(ids: Set<Long>) {
+        if (ids.isEmpty()) return
+        val current = loadFinishedIds().toMutableSet()
+        if (!current.removeAll(ids)) return
+        prefs.edit().putStringSet(KEY_FINISHED, current.map { it.toString() }.toSet()).apply()
+    }
+
+    /** Remember [ids] as deleted outright, so sync keeps tombstones. */
+    fun addDeletedIds(ids: Set<Long>) {
+        if (ids.isEmpty()) return
+        val current = loadDeletedIds().toMutableSet()
+        if (!current.addAll(ids)) return
+        prefs.edit().putStringSet(KEY_DELETED, current.map { it.toString() }.toSet()).apply()
+    }
+
+    /** Replace the whole event log (fresh-start purge of old events). */
+    fun replaceEvents(events: List<StockEvent>) {
+        prefs.edit()
+            .putString(
+                KEY_EVENTS,
+                json.encodeToString(ListSerializer(StockEvent.serializer()), events),
+            )
+            .apply()
+    }
+
     /** Usage / edit / correction events, oldest first. */
     fun loadEvents(): List<StockEvent> {
         val raw = prefs.getString(KEY_EVENTS, null) ?: return emptyList()

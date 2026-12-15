@@ -62,6 +62,17 @@ class LocalScanStore(context: Context) {
             .apply()
     }
 
+    /** 0.8.1 fresh-start purge: drop every item whose id is in [ids]. */
+    fun removeIds(ids: Set<Long>) {
+        if (ids.isEmpty()) return
+        val items = load()
+        val updated = items.filterNot { it.id in ids }
+        if (updated.size == items.size) return
+        prefs.edit()
+            .putString(KEY_ITEMS, json.encodeToString(ListSerializer(StockItem.serializer()), updated))
+            .apply()
+    }
+
     companion object {
         private const val KEY_ITEMS = "scanned_items_json"
     }

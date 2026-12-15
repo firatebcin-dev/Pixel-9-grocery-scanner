@@ -53,6 +53,35 @@ class ReceiptStore(context: Context) {
             .apply()
     }
 
+    /**
+     * 0.8.1 fresh start: Firat asked to clear everything from
+     * before 2026-12-15, receipts included, so dashboard spend
+     * starts from that day. Receipts dated before [cutoff]
+     * (yyyy-MM-dd) are removed locally and their ids recorded
+     * in the deleted set, so sync keeps the server tombstone
+     * and pull cannot resurrect them. The receipt date decides;
+     * when it is missing, the saved-at date is used, and when
+     * both are missing the receipt is kept (unknown is not old).
+     * Returns the purged ids.
+     */
+    fun purgeBefore(cutoff: String): Set<Long> {
+        val all = load()
+        val old = all.filter { receipt ->
+            val day = receipt.date?.take(10)
+                ?: receipt.savedAt?.take(10)
+            day != null && day < cutoff
+        }
+        if (old.isEmpty()) return emptySet()
+        val oldIds = old.map { it.id }.toSet()
+        save(all.filterNot { it.id in oldIds })
+        val deleted = loadDeletedIds().toMutableSet()
+        deleted += oldIds
+        prefs.edit()
+            .putStringSet(KEY_DELETED, deleted.map { it.toString() }.toSet())
+            .apply()
+        return oldIds
+    }
+
     fun loadDeletedIds(): Set<Long> {
         return prefs.getStringSet(KEY_DELETED, emptySet())?.mapNotNull { it.toLongOrNull() }
             ?.toSet() ?: emptySet()

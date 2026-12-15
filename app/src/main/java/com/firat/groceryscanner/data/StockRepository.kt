@@ -62,26 +62,81 @@ class StockRepository(
         val edited = overrides?.loadEdited().orEmpty()
         val finishedIds = overrides?.loadFinishedIds().orEmpty()
         val tombstones = overrides?.loadFinishedItems().orEmpty()
-        if (edited.isEmpty() && finishedIds.isEmpty() && tombstones.isEmpty()) return merged
-        val active = merged.activeItems.mapNotNull { item ->
-            when {
-                item.id in finishedIds -> null
-                else -> edited[item.id] ?: item
+        val combined = if (
+            edited.isEmpty() && finishedIds.isEmpty() && tombstones.isEmpty()
+        ) {
+            merged
+        } else {
+            val active = merged.activeItems.mapNotNull { item ->
+                when {
+                    item.id in finishedIds -> null
+                    else -> edited[item.id] ?: item
+                }
             }
+            val finishedById = linkedMapOf<Long, StockItem>()
+            merged.finishedItems.forEach { finishedById[it.id] = edited[it.id] ?: it }
+            merged.activeItems.filter { it.id in finishedIds }.forEach {
+                finishedById[it.id] =
+                    (edited[it.id] ?: it).copy(status = "finished", quantity = 0.0)
+            }
+            // Tombstones last: they are the newest copy of a used-up /
+            // deleted item (including scanned items gone from elsewhere).
+            tombstones.values.forEach { finishedById[it.id] = it }
+            val activeIds = active.map { it.id }.toSet()
+            val finished = finishedById.values.filterNot { it.id in activeIds }
+            merged.copy(activeItems = active, finishedItems = finished)
         }
-        val finishedById = linkedMapOf<Long, StockItem>()
-        merged.finishedItems.forEach { finishedById[it.id] = edited[it.id] ?: it }
-        merged.activeItems.filter { it.id in finishedIds }.forEach {
-            finishedById[it.id] =
-                (edited[it.id] ?: it).copy(status = "finished", quantity = 0.0)
-        }
-        // Tombstones last: they are the newest copy of a used-up /
-        // deleted item (including scanned items gone from elsewhere).
-        tombstones.values.forEach { finishedById[it.id] = it }
-        val activeIds = active.map { it.id }.toSet()
-        val finished = finishedById.values.filterNot { it.id in activeIds }
-        return merged.copy(activeItems = active, finishedItems = finished)
+        // 0.8.1 fresh start (Firat, 2026-12-15): nothing that was
+        // in stock before 2026-12-15 shows any more — not in
+        // active stock, not in finished history, and therefore
+        // not in the dashboard food-wastage section. That covers
+        // the bundled migration items (all added 2026-12-07),
+        // which otherwise reappear on every load. Items added
+        // on/after the cutoff are untouched, so finished items
+        // and wastage accumulate normally from 2026-12-15 on.
+        return combined.copy(
+            activeItems = combined.activeItems.filterNot { isBeforeFreshStart(it) },
+            finishedItems = combined.finishedItems.filterNot { isBeforeFreshStart(it) },
+        )
     }
+
+    /**
+     * 0.8.1 fresh-start purge: physically clear pre-2026-12-15
+     * stock from the on-device stores (scanned items, edited
+     * copies, finished tombstones, finished markers, old events),
+     * recording every purged id in the deleted set so sync keeps
+     * the server tombstones and nothing resurrects on later
+     * syncs or reinstalls. Idempotent and date-bounded: it only
+     * ever removes items/events dated before [FRESH_START_DATE],
+     * so running it on every app start / sync is safe and items
+     * added from 2026-12-15 onwards are never touched.
+     * Returns the purged stock ids.
+     */
+    fun purgePreFreshStart(): Set<Long> {
+        val candidates = loadFromMigration().let { it.activeItems + it.finishedItems } +
+            localScanStore?.load().orEmpty() +
+            overrides?.loadEdited()?.values.orEmpty() +
+            overrides?.loadFinishedItems()?.values.orEmpty()
+        val oldIds = candidates
+            .filter { isBeforeFreshStart(it) }
+            .map { it.id }
+            .toSet()
+        if (oldIds.isNotEmpty()) {
+            localScanStore?.removeIds(oldIds)
+            overrides?.removeEditedItems(oldIds)
+            overrides?.removeFinishedItems(oldIds)
+            overrides?.clearFinishedIds(oldIds)
+            overrides?.addDeletedIds(oldIds)
+        }
+        val events = overrides?.loadEvents().orEmpty()
+        val keptEvents = events.filterNot { it.createdAt.take(10) < FRESH_START_DATE }
+        if (keptEvents.size != events.size) overrides?.replaceEvents(keptEvents)
+        return oldIds
+    }
+
+    /** True when [item] was added before the 2026-12-15 fresh start. */
+    fun isBeforeFreshStart(item: StockItem): Boolean =
+        item.dateAdded.take(10) < FRESH_START_DATE
 
     /** Reads the bundled migration export (assets copy of data/migration/). */
     fun loadFromMigration(): StockSnapshot {
@@ -333,9 +388,15 @@ class StockRepository(
         overrides?.saveFinishedItem(item, deleted = true)
     }
 
-    /** Usage / edit / correction events, oldest first. */
+    /**
+     * Usage / edit / correction events, oldest first. Events
+     * before the 2026-12-15 fresh start are excluded (and are
+     * physically purged by [purgePreFreshStart]), so dashboard
+     * usage / recent activity start from that day.
+     */
     fun loadEvents(): List<com.firat.groceryscanner.model.StockEvent> =
         overrides?.loadEvents().orEmpty()
+            .filterNot { it.createdAt.take(10) < FRESH_START_DATE }
 
     private fun recordEvent(kind: String, itemName: String, detail: String?) {
         val events = overrides?.loadEvents().orEmpty()
@@ -348,5 +409,17 @@ class StockRepository(
                 createdAt = Instant.now().toString(),
             ),
         )
+    }
+
+    companion object {
+        /**
+         * 0.8.1 fresh start: Firat asked on 2026-12-15 to clear
+         * the food-wastage history and get rid of anything that
+         * was in stock before that day. Stock, finished items,
+         * events and receipts dated before this day are purged /
+         * hidden; everything from this day onwards behaves
+         * exactly as before.
+         */
+        const val FRESH_START_DATE = "2026-12-15"
     }
 }

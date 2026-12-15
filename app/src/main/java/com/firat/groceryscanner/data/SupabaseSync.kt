@@ -217,6 +217,12 @@ class SupabaseSync(
                 val startedAt = Instant.now()
                 try {
                     val token = ensureAccessToken()
+                    // 0.8.1 fresh start: clear pre-2026-12-15
+                    // stock/receipts/events from the local stores
+                    // first (ids stay in the deleted sets), so
+                    // neither pull nor push can resurrect them.
+                    repository.purgePreFreshStart()
+                    receiptStore.purgeBefore(StockRepository.FRESH_START_DATE)
                     // Pull strictly before push: server deletions
                     // land locally (and as tombstones) first, so
                     // push cannot resurrect them.
@@ -272,6 +278,19 @@ class SupabaseSync(
             val item = stockItemFromRow(row) ?: continue
             val serverUpdated = parseInstant(row.optString("updated_at"))
             val local = localStock[item.id]
+            // 0.8.1 fresh start: a pre-2026-12-15 server row is
+            // never restored/applied, even if it is still live
+            // server-side. Its id joins the server-deleted set
+            // and any local copy is mirrored as deleted, so the
+            // purge + push keep it gone for good.
+            if (repository.isBeforeFreshStart(item)) {
+                serverDeletedStockIds += item.id
+                if (local != null) {
+                    repository.applyServerDeletion(item)
+                    changed = true
+                }
+                continue
+            }
             when {
                 local == null && !deleted -> {
                     repository.restoreServerItem(item)
@@ -312,6 +331,18 @@ class SupabaseSync(
         for (i in 0 until receiptRows.length()) {
             val row = receiptRows.getJSONObject(i)
             val clientId = row.optString("client_id").toLongOrNull() ?: continue
+            // 0.8.1 fresh start: a receipt dated before
+            // 2026-12-15 is treated exactly like a server
+            // deletion — never restored, local copy removed,
+            // id kept as a tombstone for push.
+            val receiptDay = row.optString("receipt_date").takeIf { it.isNotEmpty() }?.take(10)
+                ?: row.optString("saved_at").takeIf { it.isNotEmpty() }?.take(10)
+            if (receiptDay != null && receiptDay < StockRepository.FRESH_START_DATE) {
+                serverDeletedReceiptIds += clientId
+                if (clientId in localReceipts) changed = true
+                receiptStore.remove(clientId)
+                continue
+            }
             if (!row.isNull("deleted_at")) {
                 serverDeletedReceiptIds += clientId
                 // Mirror stock deletion: a receipt soft-deleted on
@@ -485,9 +516,18 @@ class SupabaseSync(
         val deletedIds = receiptStore.loadDeletedIds() + serverDeletedReceiptIds
         if (receipts.isEmpty() && deletedIds.isEmpty()) return
 
-        val array = JSONArray()
+        // 0.8.1 fix for PGRST102 "All object keys must match"
+        // (Firat's screenshot, 2026-12-15): PostgREST requires
+        // every object in one bulk insert/upsert to carry the
+        // identical set of keys. Live receipt rows have 8 keys,
+        // tombstone rows only 3, so they must go up in two
+        // separate homogeneous upserts — never one mixed array.
+        // (Every other bulk upsert here is built by a single
+        // row function with putNullable emitting explicit
+        // nulls, so those arrays are already homogeneous.)
+        val liveArray = JSONArray()
         for (receipt in receipts) {
-            array.put(
+            liveArray.put(
                 JSONObject()
                     .put("client_id", receipt.id.toString())
                     .putNullable("store", receipt.store)
@@ -499,16 +539,24 @@ class SupabaseSync(
                     .put("deleted_at", JSONObject.NULL),
             )
         }
-        for (id in deletedIds) {
-            array.put(
-                JSONObject()
-                    .put("client_id", id.toString())
-                    .put("updated_at", now)
-                    .put("deleted_at", now),
-            )
-        }
         // return=representation so we learn each receipt's uuid.
-        val saved = upsertReturning(token, "receipts", "client_id", array)
+        val saved = if (liveArray.length() > 0) {
+            upsertReturning(token, "receipts", "client_id", liveArray)
+        } else {
+            JSONArray()
+        }
+        if (deletedIds.isNotEmpty()) {
+            val tombstoneArray = JSONArray()
+            for (id in deletedIds) {
+                tombstoneArray.put(
+                    JSONObject()
+                        .put("client_id", id.toString())
+                        .put("updated_at", now)
+                        .put("deleted_at", now),
+                )
+            }
+            upsert(token, "receipts", "client_id", tombstoneArray)
+        }
         val uuidByClientId = mutableMapOf<String, String>()
         for (i in 0 until saved.length()) {
             val row = saved.getJSONObject(i)
