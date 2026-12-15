@@ -2,10 +2,16 @@ package com.firat.groceryscanner
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -53,8 +59,13 @@ import kotlinx.coroutines.withContext
  *   taps, and using things up is tap-to-edit.
  * - The scanner's "Done scanning" tap hands its session summary
  *   back here, and Stock shows it once.
- * - Receipts (2026-12-15): read-and-store only, reached from the
- *   Receipts button on Stock. No matching/analytics yet.
+ * - Receipts (2026-12-15): read-and-store only. No
+ *   matching/analytics yet.
+ * - Navigation (2026-12-15): Firat asked to go back and forth
+ *   between the pages, so a bottom navigation bar (Stock / Scan
+ *   / Receipts) is visible on every main screen. Saved receipts
+ *   and the stock list live in their ViewModels/stores, so
+ *   switching pages loses neither; leaving Scan reloads Stock.
  */
 class MainActivity : ComponentActivity() {
 
@@ -103,20 +114,65 @@ class MainActivity : ComponentActivity() {
                         snapshot?.let { stockViewModel.loadItems(it.activeItems) }
                     }
 
-                    val startScanning: () -> Unit = {
-                        screen = Screen.SCAN
+                    // Persistent bottom navigation: Firat can move
+                    // back and forth between Stock, Scan and
+                    // Receipts from any main screen.
+                    val navigate: (Screen) -> Unit = { target ->
+                        if (screen == Screen.SCAN && target != Screen.SCAN) {
+                            // Leaving the scanner: reload Stock so
+                            // anything just scanned shows up.
+                            refreshKey++
+                        }
+                        screen = target
+                    }
+                    val startScanning: () -> Unit = { navigate(Screen.SCAN) }
+
+                    // System back from the scanner returns to Stock.
+                    // Receipts handles its own back (sub-screen ->
+                    // list -> Stock) inside ReceiptsScreen.
+                    BackHandler(enabled = screen == Screen.SCAN) {
+                        navigate(Screen.STOCK)
                     }
 
+                    Scaffold(
+                        bottomBar = {
+                            NavigationBar {
+                                NavigationBarItem(
+                                    selected = screen == Screen.STOCK,
+                                    onClick = { navigate(Screen.STOCK) },
+                                    icon = { Text("☰") },
+                                    label = { Text("Stock") },
+                                )
+                                NavigationBarItem(
+                                    selected = screen == Screen.SCAN,
+                                    onClick = { navigate(Screen.SCAN) },
+                                    icon = { Text("▣") },
+                                    label = { Text("Scan") },
+                                )
+                                NavigationBarItem(
+                                    selected = screen == Screen.RECEIPTS,
+                                    onClick = { navigate(Screen.RECEIPTS) },
+                                    icon = { Text("🧾") },
+                                    label = { Text("Receipts") },
+                                )
+                            }
+                        },
+                    ) { padding ->
                     when {
                         screen == Screen.RECEIPTS -> ReceiptsScreen(
                             viewModel = receiptsViewModel,
                             voice = voice,
-                            onBackToStock = { screen = Screen.STOCK },
+                            onBackToStock = { navigate(Screen.STOCK) },
+                            modifier = Modifier.padding(padding),
                         )
-                        error != null -> androidx.compose.material3.Text(
+                        error != null -> Text(
                             "Could not load stock: $error",
+                            modifier = Modifier.padding(padding),
                         )
-                        snapshot == null -> androidx.compose.material3.Text("Loading your stock…")
+                        snapshot == null -> Text(
+                            "Loading your stock…",
+                            modifier = Modifier.padding(padding),
+                        )
                         screen == Screen.SCAN -> ScannerScreen(
                             repository = repository,
                             snapshot = snapshot!!,
@@ -125,7 +181,8 @@ class MainActivity : ComponentActivity() {
                                 refreshKey++
                                 screen = Screen.STOCK
                             },
-                            onBackToStock = { screen = Screen.STOCK },
+                            onBackToStock = { navigate(Screen.STOCK) },
+                            modifier = Modifier.padding(padding),
                         )
                         else -> StockScreen(
                             // Group from the ViewModel's list,
@@ -144,8 +201,10 @@ class MainActivity : ComponentActivity() {
                             viewModel = stockViewModel,
                             rules = snapshot!!.rules,
                             onStartScanning = startScanning,
-                            onOpenReceipts = { screen = Screen.RECEIPTS },
+                            onOpenReceipts = { navigate(Screen.RECEIPTS) },
+                            modifier = Modifier.padding(padding),
                         )
+                    }
                     }
                 }
             }

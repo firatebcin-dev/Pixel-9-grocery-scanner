@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
@@ -43,6 +44,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -78,6 +80,15 @@ import kotlin.math.roundToInt
  *
  * Spoken prompts confirm "Receipt saved"; there is no voice input
  * anywhere in the app (removed 2026-12-15).
+ *
+ * Navigation (2026-12-15): Firat asked to go back and forth
+ * between the pages. A bottom navigation bar (Stock / Scan /
+ * Receipts, in MainActivity) is always visible; on top of that
+ * every Receipts sub-screen has a clear Back button, and the
+ * system back gesture/button goes sub-screen -> list -> Stock.
+ * Draft review state is saveable, so switching pages and coming
+ * back does not lose an unsaved receipt review; saved receipts
+ * live in the store and are never lost by navigating.
  */
 @Composable
 fun ReceiptsScreen(
@@ -86,21 +97,45 @@ fun ReceiptsScreen(
     onBackToStock: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var mode by remember { mutableStateOf(ReceiptsMode.LIST) }
-    var selectedId by remember { mutableStateOf<Long?>(null) }
-    var draftRawText by remember { mutableStateOf("") }
-    var draftShop by remember { mutableStateOf("") }
-    var draftDate by remember { mutableStateOf("") }
-    var draftTotal by remember { mutableStateOf("") }
-    val draftLines = remember { mutableStateListOf<DraftLine>() }
+    // Saveable so switching to Stock/Scan via the bottom bar and
+    // coming back restores the sub-screen and any draft review.
+    var modeName by rememberSaveable { mutableStateOf(ReceiptsMode.LIST.name) }
+    val mode = ReceiptsMode.valueOf(modeName)
+    fun goToMode(value: ReceiptsMode) { modeName = value.name }
+    var selectedId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var draftRawText by rememberSaveable { mutableStateOf("") }
+    var draftShop by rememberSaveable { mutableStateOf("") }
+    var draftDate by rememberSaveable { mutableStateOf("") }
+    var draftTotal by rememberSaveable { mutableStateOf("") }
+    val draftLines = rememberSaveable(
+        saver = listSaver<androidx.compose.runtime.snapshots.SnapshotStateList<DraftLine>, String>(
+            save = { lines -> lines.flatMap { listOf(it.text, it.priceText) } },
+            restore = { saved ->
+                mutableStateListOf<DraftLine>().apply {
+                    saved.chunked(2).forEach { pair ->
+                        add(DraftLine(pair[0], pair.getOrElse(1) { "" }))
+                    }
+                }
+            },
+        ),
+    ) { mutableStateListOf<DraftLine>() }
+
+    // System back: sub-screen -> receipts list -> Stock.
+    BackHandler {
+        if (mode == ReceiptsMode.LIST) {
+            onBackToStock()
+        } else {
+            goToMode(ReceiptsMode.LIST)
+        }
+    }
 
     when (mode) {
         ReceiptsMode.LIST -> ReceiptListContent(
             viewModel = viewModel,
-            onScanReceipt = { mode = ReceiptsMode.CAPTURE },
+            onScanReceipt = { goToMode(ReceiptsMode.CAPTURE) },
             onOpenReceipt = { receipt ->
                 selectedId = receipt.id
-                mode = ReceiptsMode.DETAIL
+                goToMode(ReceiptsMode.DETAIL)
             },
             onBackToStock = onBackToStock,
             modifier = modifier,
@@ -121,9 +156,10 @@ fun ReceiptsScreen(
                         )
                     },
                 )
-                mode = ReceiptsMode.REVIEW
+                goToMode(ReceiptsMode.REVIEW)
             },
-            onCancel = { mode = ReceiptsMode.LIST },
+            onCancel = { goToMode(ReceiptsMode.LIST) },
+            onBackToStock = onBackToStock,
             modifier = modifier,
         )
         ReceiptsMode.REVIEW -> ReceiptReviewContent(
@@ -153,24 +189,26 @@ fun ReceiptsScreen(
                         savedAt = Instant.now().toString(),
                     ),
                 )
-                mode = ReceiptsMode.LIST
+                goToMode(ReceiptsMode.LIST)
             },
-            onDiscard = { mode = ReceiptsMode.LIST },
+            onDiscard = { goToMode(ReceiptsMode.LIST) },
+            onBackToStock = onBackToStock,
             modifier = modifier,
         )
         ReceiptsMode.DETAIL -> {
             val receipt = viewModel.receipts.firstOrNull { it.id == selectedId }
             if (receipt == null) {
                 // Deleted or gone — back to the list.
-                LaunchedEffect(Unit) { mode = ReceiptsMode.LIST }
+                LaunchedEffect(Unit) { goToMode(ReceiptsMode.LIST) }
             } else {
                 ReceiptDetailContent(
                     receipt = receipt,
                     onDelete = {
                         viewModel.deleteReceipt(receipt)
-                        mode = ReceiptsMode.LIST
+                        goToMode(ReceiptsMode.LIST)
                     },
-                    onBack = { mode = ReceiptsMode.LIST },
+                    onBack = { goToMode(ReceiptsMode.LIST) },
+                    onBackToStock = onBackToStock,
                     modifier = modifier,
                 )
             }
@@ -194,6 +232,13 @@ private fun ReceiptListContent(
 ) {
     LazyColumn(modifier = modifier.padding(16.dp)) {
         item {
+            OutlinedButton(
+                onClick = onBackToStock,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("← Back to Stock")
+            }
+            Spacer(modifier = Modifier.height(12.dp))
             Text(
                 "Receipts",
                 style = MaterialTheme.typography.headlineMedium,
@@ -212,9 +257,6 @@ private fun ReceiptListContent(
                     .height(56.dp),
             ) {
                 Text("Scan receipt", style = MaterialTheme.typography.titleLarge)
-            }
-            TextButton(onClick = onBackToStock) {
-                Text("Back to stock")
             }
             viewModel.statusMessage?.let { message ->
                 Text(
@@ -274,6 +316,7 @@ private fun ReceiptCaptureContent(
     voice: VoicePrompter,
     onRead: (ReceiptParser.ParsedReceipt) -> Unit,
     onCancel: () -> Unit,
+    onBackToStock: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -450,8 +493,13 @@ private fun ReceiptCaptureContent(
                         style = MaterialTheme.typography.titleLarge,
                     )
                 }
-                TextButton(onClick = onCancel) {
-                    Text("Cancel", color = Color.White)
+                Row {
+                    TextButton(onClick = onCancel) {
+                        Text("← Back to receipts", color = Color.White)
+                    }
+                    TextButton(onClick = onBackToStock) {
+                        Text("Back to Stock", color = Color.White)
+                    }
                 }
             }
         } else {
@@ -491,7 +539,10 @@ private fun ReceiptCaptureContent(
                 }
                 Spacer(modifier = Modifier.height(8.dp))
                 TextButton(onClick = onCancel) {
-                    Text("Back to receipts")
+                    Text("← Back to receipts")
+                }
+                TextButton(onClick = onBackToStock) {
+                    Text("Back to Stock")
                 }
             }
         }
@@ -511,10 +562,21 @@ private fun ReceiptReviewContent(
     lines: MutableList<DraftLine>,
     onSave: () -> Unit,
     onDiscard: () -> Unit,
+    onBackToStock: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     LazyColumn(modifier = modifier.padding(16.dp)) {
         item {
+            Row {
+                OutlinedButton(onClick = onDiscard) {
+                    Text("← Back to receipts")
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                OutlinedButton(onClick = onBackToStock) {
+                    Text("Back to Stock")
+                }
+            }
+            Spacer(modifier = Modifier.height(12.dp))
             Text(
                 "Check the receipt",
                 style = MaterialTheme.typography.headlineMedium,
@@ -621,10 +683,21 @@ private fun ReceiptDetailContent(
     receipt: Receipt,
     onDelete: () -> Unit,
     onBack: () -> Unit,
+    onBackToStock: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     LazyColumn(modifier = modifier.padding(16.dp)) {
         item {
+            Row {
+                OutlinedButton(onClick = onBack) {
+                    Text("← Back to receipts")
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                OutlinedButton(onClick = onBackToStock) {
+                    Text("Back to Stock")
+                }
+            }
+            Spacer(modifier = Modifier.height(12.dp))
             Text(
                 receipt.store ?: "Unknown shop",
                 style = MaterialTheme.typography.headlineMedium,
@@ -666,7 +739,10 @@ private fun ReceiptDetailContent(
             }
             Spacer(modifier = Modifier.height(8.dp))
             TextButton(onClick = onBack) {
-                Text("Back to receipts")
+                Text("← Back to receipts")
+            }
+            TextButton(onClick = onBackToStock) {
+                Text("Back to Stock")
             }
         }
     }
