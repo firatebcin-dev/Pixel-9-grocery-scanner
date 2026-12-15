@@ -77,6 +77,42 @@ class StockOverrides(context: Context) {
         prefs.edit().putStringSet(KEY_FINISHED, ids.map { it.toString() }.toSet()).apply()
     }
 
+    /**
+     * 0.7.0 sync: full copies of items used up / deleted, so sync
+     * can push them as finished (or soft-deleted) even when the
+     * item was a scanned item that no longer exists anywhere else
+     * on the phone. Keyed by item id, newest copy wins.
+     */
+    fun loadFinishedItems(): Map<Long, StockItem> {
+        val raw = prefs.getString(KEY_FINISHED_ITEMS, null) ?: return emptyMap()
+        return try {
+            json.decodeFromString(ListSerializer(StockItem.serializer()), raw)
+                .associateBy { it.id }
+        } catch (e: Exception) {
+            emptyMap()
+        }
+    }
+
+    fun saveFinishedItem(item: StockItem, deleted: Boolean) {
+        val all = loadFinishedItems().toMutableMap()
+        all[item.id] = item.copy(status = "finished", quantity = 0.0)
+        prefs.edit()
+            .putString(
+                KEY_FINISHED_ITEMS,
+                json.encodeToString(ListSerializer(StockItem.serializer()), all.values.toList()),
+            )
+            .apply()
+        val deletedIds = loadDeletedIds().toMutableSet()
+        if (deleted) deletedIds += item.id else deletedIds -= item.id
+        prefs.edit().putStringSet(KEY_DELETED, deletedIds.map { it.toString() }.toSet()).apply()
+    }
+
+    /** Ids deleted outright (sync pushes deleted_at), vs used up. */
+    fun loadDeletedIds(): Set<Long> {
+        return prefs.getStringSet(KEY_DELETED, emptySet())?.mapNotNull { it.toLongOrNull() }
+            ?.toSet() ?: emptySet()
+    }
+
     fun unmarkFinished(id: Long) {
         val ids = loadFinishedIds().toMutableSet()
         if (!ids.remove(id)) return
@@ -107,5 +143,7 @@ class StockOverrides(context: Context) {
         private const val KEY_EDITED = "edited_items_json"
         private const val KEY_FINISHED = "finished_ids"
         private const val KEY_EVENTS = "stock_events_json"
+        private const val KEY_FINISHED_ITEMS = "finished_items_json"
+        private const val KEY_DELETED = "deleted_ids"
     }
 }

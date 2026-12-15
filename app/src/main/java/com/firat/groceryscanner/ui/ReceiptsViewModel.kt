@@ -19,6 +19,9 @@ class ReceiptsViewModel(
     private val voice: VoicePrompter,
 ) : ViewModel() {
 
+    /** 0.7.0 sync hook, wired in MainActivity. */
+    var onLocalChange: (() -> Unit)? = null
+
     var receipts by mutableStateOf<List<Receipt>>(emptyList())
         private set
     var statusMessage by mutableStateOf<String?>(null)
@@ -37,6 +40,7 @@ class ReceiptsViewModel(
         reload()
         statusMessage = "Receipt saved."
         voice.speak("Receipt saved.")
+        onLocalChange?.invoke()
     }
 
     fun deleteReceipt(receipt: Receipt) {
@@ -44,6 +48,7 @@ class ReceiptsViewModel(
         reload()
         statusMessage = "Receipt deleted."
         voice.speak("Receipt deleted.")
+        onLocalChange?.invoke()
     }
 }
 

@@ -69,4 +69,13 @@ class ScanHistory(context: Context) {
     }
 
     fun has(barcode: String): Boolean = prefs.contains(barcode)
+
+    /** 0.7.0 sync: every remembered barcode -> product entry. */
+    fun allEntries(): Map<String, OpenFoodFactsClient.ProductInfo> {
+        val result = mutableMapOf<String, OpenFoodFactsClient.ProductInfo>()
+        for (barcode in prefs.all.keys) {
+            lookup(barcode)?.let { result[barcode] = it }
+        }
+        return result
+    }
 }

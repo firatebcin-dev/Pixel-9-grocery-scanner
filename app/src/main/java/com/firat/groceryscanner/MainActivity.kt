@@ -25,8 +25,7 @@ import com.firat.groceryscanner.data.ReceiptStore
 import com.firat.groceryscanner.data.ScanHistory
 import com.firat.groceryscanner.data.StockOverrides
 import com.firat.groceryscanner.data.StockRepository
-import com.firat.groceryscanner.data.SupabaseBackend
-import com.firat.groceryscanner.data.SupabaseConfig
+import com.firat.groceryscanner.data.SupabaseSync
 import com.firat.groceryscanner.ui.ReceiptsScreen
 import com.firat.groceryscanner.ui.ReceiptsViewModel
 import com.firat.groceryscanner.ui.ReceiptsViewModelFactory
@@ -61,6 +60,10 @@ import kotlinx.coroutines.withContext
  *   back here, and Stock shows it once.
  * - Receipts (2026-12-15): read-and-store only. No
  *   matching/analytics yet.
+ * - Supabase live sync (0.7.0, 2026-12-15): sign-in + Sync now
+ *   on the Stock screen; stock/receipts push after local changes
+ *   and pull/merge on start. Offline behaviour unchanged when
+ *   not configured or not signed in.
  * - Navigation (2026-12-15): Firat asked to go back and forth
  *   between the pages, so a bottom navigation bar (Stock / Scan
  *   / Receipts) is visible on every main screen. Saved receipts
@@ -76,11 +79,16 @@ class MainActivity : ComponentActivity() {
         val history = ScanHistory(applicationContext)
         val repository = StockRepository(
             context = applicationContext,
-            backend = if (SupabaseConfig.isConfigured) SupabaseBackend() else null,
             localScanStore = LocalScanStore(applicationContext),
             overrides = StockOverrides(applicationContext),
             history = history,
         )
+        val receiptStore = ReceiptStore(applicationContext)
+        // 0.7.0 live sync. No-op unless the build carries
+        // Supabase config (CI secrets) and Firat is signed in;
+        // local stores stay the immediate source of truth.
+        val sync = SupabaseSync(applicationContext, repository, receiptStore)
+        repository.onLocalChange = { sync.requestSync() }
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
@@ -91,15 +99,24 @@ class MainActivity : ComponentActivity() {
                     )
                     val receiptsViewModel: ReceiptsViewModel = viewModel(
                         factory = ReceiptsViewModelFactory(
-                            remember { ReceiptStore(context) },
+                            receiptStore,
                             voice,
                         ),
                     )
+                    receiptsViewModel.onLocalChange = { sync.requestSync() }
                     var screen by remember { mutableStateOf(Screen.STOCK) }
                     var snapshot by remember { mutableStateOf<StockRepository.StockSnapshot?>(null) }
                     var error by remember { mutableStateOf<String?>(null) }
                     // Bump after a scan session so Stock reloads with new items.
                     var refreshKey by remember { mutableStateOf(0) }
+                    // After a sync merges server rows into the
+                    // local stores, reload Stock and Receipts.
+                    sync.onMerged = {
+                        refreshKey++
+                        receiptsViewModel.reload()
+                    }
+                    // Pull/push once on app start when signed in.
+                    LaunchedEffect(Unit) { sync.syncNow() }
                     LaunchedEffect(refreshKey) {
                         snapshot = try {
                             withContext(Dispatchers.IO) { repository.load() }
@@ -201,6 +218,7 @@ class MainActivity : ComponentActivity() {
                             viewModel = stockViewModel,
                             rules = snapshot!!.rules,
                             onStartScanning = startScanning,
+                            sync = sync,
                             modifier = Modifier.padding(padding),
                         )
                     }

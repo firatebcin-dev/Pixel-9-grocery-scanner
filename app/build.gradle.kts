@@ -13,9 +13,19 @@ android {
         applicationId = "com.firat.groceryscanner"
         minSdk = 29
         targetSdk = 34
-        versionCode = 12
-        versionName = "0.6.4"
+        versionCode = 13
+        versionName = "0.7.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        // Supabase config injected at build time from the
+        // environment (GitHub Actions secrets SUPABASE_URL /
+        // SUPABASE_ANON_KEY). Empty when unset: the app then runs
+        // exactly as before, fully offline. No keys in the repo.
+        val supabaseUrl = (System.getenv("SUPABASE_URL") ?: "")
+            .replace("\\", "").replace("\"", "")
+        val supabaseAnonKey = (System.getenv("SUPABASE_ANON_KEY") ?: "")
+            .replace("\\", "").replace("\"", "")
+        buildConfigField("String", "SUPABASE_URL", "\"$supabaseUrl\"")
+        buildConfigField("String", "SUPABASE_ANON_KEY", "\"$supabaseAnonKey\"")
     }
 
     buildTypes {
@@ -37,6 +47,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 
@@ -56,13 +67,10 @@ dependencies {
     // viewModelScope used by ScannerViewModel (M2).
     implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.5")
 
-    // Supabase (Postgres + Storage + REST) — M1 backend layer.
-    // Maven coordinates use io.github.jan-tennert.supabase, but the
-    // Kotlin package is io.github.jan.supabase (no hyphen — Kotlin
-    // cannot import a hyphenated package; see SupabaseClient.kt).
-    implementation("io.github.jan-tennert.supabase:postgrest-kt:3.0.0")
-    implementation("io.github.jan-tennert.supabase:storage-kt:3.0.0")
-    implementation("io.github.jan-tennert.supabase:realtime-kt:3.0.0")
+    // Supabase sync (0.7.0) talks to the Auth + PostgREST REST
+    // APIs directly over OkHttp (below), so no supabase-kt
+    // dependency is needed. The anon/publishable key arrives via
+    // BuildConfig from CI secrets; RLS keeps data authenticated-only.
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 

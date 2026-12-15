@@ -24,12 +24,19 @@ import java.time.LocalDate
  */
 class StockRepository(
     private val context: Context,
-    private val backend: SupabaseBackend? = null,
     private val localScanStore: LocalScanStore? = null,
     private val overrides: StockOverrides? = null,
     private val history: ScanHistory? = null,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
+
+    /**
+     * 0.7.0 sync hook: invoked after every local stock change
+     * (scan save, edit, use-up, delete, correction). MainActivity
+     * wires it to SupabaseSync.requestSync(); null / not signed in
+     * means purely local behaviour, exactly as before.
+     */
+    var onLocalChange: (() -> Unit)? = null
 
     data class StockSnapshot(
         val activeItems: List<StockItem>,
@@ -38,16 +45,11 @@ class StockRepository(
     )
 
     suspend fun load(): StockSnapshot {
-        val live = backend?.takeIf { SupabaseConfig.isConfigured }
-        val base = if (live != null) {
-            StockSnapshot(
-                activeItems = live.fetchActiveStock(),
-                finishedItems = emptyList(),
-                rules = live.fetchRules(),
-            )
-        } else {
-            loadFromMigration()
-        }
+        // Local stores are always the immediate source of truth.
+        // Supabase sync (0.7.0) merges server rows into those same
+        // local stores in the background, so load() never blocks
+        // on the network and an empty server can never blank stock.
+        val base = loadFromMigration()
         // M2: scanned items saved on-device join the active list.
         val scanned = localScanStore?.load().orEmpty()
         val merged = if (scanned.isEmpty()) base else base.copy(
@@ -59,17 +61,25 @@ class StockRepository(
         // original by id, finished ids move to the finished list.
         val edited = overrides?.loadEdited().orEmpty()
         val finishedIds = overrides?.loadFinishedIds().orEmpty()
-        if (edited.isEmpty() && finishedIds.isEmpty()) return merged
+        val tombstones = overrides?.loadFinishedItems().orEmpty()
+        if (edited.isEmpty() && finishedIds.isEmpty() && tombstones.isEmpty()) return merged
         val active = merged.activeItems.mapNotNull { item ->
             when {
                 item.id in finishedIds -> null
                 else -> edited[item.id] ?: item
             }
         }
-        val finished = merged.activeItems
-            .filter { it.id in finishedIds }
-            .map { (edited[it.id] ?: it).copy(status = "finished", quantity = 0.0) } +
-            merged.finishedItems.map { edited[it.id] ?: it }
+        val finishedById = linkedMapOf<Long, StockItem>()
+        merged.finishedItems.forEach { finishedById[it.id] = edited[it.id] ?: it }
+        merged.activeItems.filter { it.id in finishedIds }.forEach {
+            finishedById[it.id] =
+                (edited[it.id] ?: it).copy(status = "finished", quantity = 0.0)
+        }
+        // Tombstones last: they are the newest copy of a used-up /
+        // deleted item (including scanned items gone from elsewhere).
+        tombstones.values.forEach { finishedById[it.id] = it }
+        val activeIds = active.map { it.id }.toSet()
+        val finished = finishedById.values.filterNot { it.id in activeIds }
         return merged.copy(activeItems = active, finishedItems = finished)
     }
 
@@ -200,6 +210,7 @@ class StockRepository(
             status = "active",
         )
         localScanStore?.add(item)
+        onLocalChange?.invoke()
         return item
     }
 
@@ -217,6 +228,7 @@ class StockRepository(
         localScanStore?.replace(item)
         overrides?.saveEdited(item)
         overrides?.unmarkFinished(item.id)
+        onLocalChange?.invoke()
         return item
     }
 
@@ -231,13 +243,16 @@ class StockRepository(
             localScanStore?.remove(item.id)
             overrides?.markFinished(item.id)
             overrides?.removeEdited(item.id)
+            overrides?.saveFinishedItem(item, deleted = false)
             recordEvent("used_all", item.name, detail)
+            onLocalChange?.invoke()
             null
         } else {
             val updated = item.copy(quantity = remainingQuantity)
             localScanStore?.replace(updated)
             overrides?.saveEdited(updated)
             recordEvent("used_partial", item.name, detail)
+            onLocalChange?.invoke()
             updated
         }
     }
@@ -247,7 +262,9 @@ class StockRepository(
         localScanStore?.remove(item.id)
         overrides?.markFinished(item.id)
         overrides?.removeEdited(item.id)
+        overrides?.saveFinishedItem(item, deleted = true)
         recordEvent("corrected", item.name, "removed from stock")
+        onLocalChange?.invoke()
     }
 
     /**
@@ -263,7 +280,57 @@ class StockRepository(
         localScanStore?.replace(updated)
         overrides?.saveEdited(updated)
         recordEvent("corrected", item.name, "renamed to $name")
+        onLocalChange?.invoke()
         return updated
+    }
+
+    // ---- 0.7.0 sync-facing helpers ---------------------------------------
+    // SupabaseSync reads local state via load()/loadEvents() and
+    // merges server rows back through these, so all local-store
+    // knowledge stays in the repository.
+
+    /** Ids deleted outright locally (sync pushes deleted_at). */
+    fun deletedItemIds(): Set<Long> = overrides?.loadDeletedIds().orEmpty()
+
+    /** Every remembered barcode correction, for sync push. */
+    fun barcodeCorrections(): Map<String, OpenFoodFactsClient.ProductInfo> =
+        history?.allEntries().orEmpty()
+
+    /**
+     * Merge a server stock row that is missing locally (e.g. after
+     * a reinstall). Finished rows are stored as tombstones so they
+     * stay out of the active list but remain as history.
+     */
+    fun restoreServerItem(item: StockItem) {
+        if (item.status == "finished") {
+            overrides?.markFinished(item.id)
+            overrides?.saveFinishedItem(item, deleted = false)
+        } else {
+            localScanStore?.add(item)
+            overrides?.unmarkFinished(item.id)
+        }
+    }
+
+    /** Apply a newer server copy over the local one. */
+    fun applyServerItem(item: StockItem) {
+        if (item.status == "finished") {
+            localScanStore?.remove(item.id)
+            overrides?.markFinished(item.id)
+            overrides?.removeEdited(item.id)
+            overrides?.saveFinishedItem(item, deleted = false)
+        } else {
+            localScanStore?.replace(item)
+            overrides?.saveEdited(item)
+            overrides?.unmarkFinished(item.id)
+        }
+    }
+
+    /** Server row was soft-deleted: mirror that locally. */
+    fun applyServerDeletion(item: StockItem) {
+        localScanStore?.remove(item.id)
+        overrides?.markFinished(item.id)
+        overrides?.removeEdited(item.id)
+        overrides?.saveFinishedItem(item, deleted = true)
     }
 
     /** Usage / edit / correction events, oldest first. */

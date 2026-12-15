@@ -18,6 +18,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
+import com.firat.groceryscanner.data.SupabaseSync
 import com.firat.groceryscanner.model.LocationRule
 import com.firat.groceryscanner.model.StockItem
 
@@ -49,6 +50,7 @@ fun StockScreen(
     rules: List<LocationRule>,
     modifier: Modifier = Modifier,
     onStartScanning: (() -> Unit)? = null,
+    sync: SupabaseSync? = null,
 ) {
     LazyColumn(modifier = modifier.padding(16.dp)) {
         item {
@@ -75,6 +77,9 @@ fun StockScreen(
             }
             // No Receipts button here: the bottom navigation
             // (Stock / Scan / Receipts) already covers it.
+            if (sync != null) {
+                SyncSection(sync)
+            }
             viewModel.statusMessage?.let { message ->
                 Text(
                     message,
