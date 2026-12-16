@@ -181,8 +181,15 @@ class StockRepository(
     /** Groups active stock by location, in Fridge / Freezer / Pantry / Counter order. */
     fun groupByLocation(items: List<StockItem>): Map<String, List<StockItem>> {
         val order = listOf("Fridge", "Freezer", "Pantry", "Counter")
+        // Tie-break on the location name: without it every location
+        // outside [order] compares equal (all rank 99) and the sorted
+        // map merges them into one group under the first such name —
+        // e.g. Bathroom sink items showing under Baby wardrobe.
         return items.groupBy { it.location }
-            .toSortedMap(compareBy { order.indexOf(it).takeIf { idx -> idx >= 0 } ?: 99 })
+            .toSortedMap(
+                compareBy<String> { order.indexOf(it).takeIf { idx -> idx >= 0 } ?: 99 }
+                    .thenBy { it }
+            )
     }
 
     /**

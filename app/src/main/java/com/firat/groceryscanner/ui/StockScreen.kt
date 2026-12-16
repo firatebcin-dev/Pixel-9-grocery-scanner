@@ -15,6 +15,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
@@ -52,6 +56,11 @@ fun StockScreen(
     onStartScanning: (() -> Unit)? = null,
     sync: SupabaseSync? = null,
 ) {
+    // Locations start collapsed (Firat, 2026-12-16): show the total
+    // per location, tap a location to see its individual items.
+    var expandedLocations by rememberSaveable {
+        mutableStateOf<Set<String>>(emptySet())
+    }
     LazyColumn(modifier = modifier.padding(16.dp)) {
         item {
             Text(
@@ -107,15 +116,50 @@ fun StockScreen(
             }
         }
         grouped.forEach { (location, items) ->
-            item {
-                Text(
-                    "$location (${items.size})",
-                    style = MaterialTheme.typography.titleLarge,
-                    modifier = Modifier.padding(top = 12.dp, bottom = 8.dp),
-                )
+            val expanded = location in expandedLocations
+            item(key = "location-$location") {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 12.dp, bottom = 4.dp)
+                        .clickable {
+                            expandedLocations = if (expanded) {
+                                expandedLocations - location
+                            } else {
+                                expandedLocations + location
+                            }
+                        },
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    ),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                location,
+                                style = MaterialTheme.typography.titleLarge,
+                            )
+                            Text(
+                                "${items.size} items  •  " +
+                                    "${formatQuantity(items.sumOf { it.quantity })} total",
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                        }
+                        Text(
+                            if (expanded) "▲" else "▼",
+                            style = MaterialTheme.typography.titleLarge,
+                        )
+                    }
+                }
             }
-            items(items) { item ->
-                StockCard(item, onClick = { viewModel.openEdit(item) })
+            if (expanded) {
+                items(items, key = { it.id }) { item ->
+                    StockCard(item, onClick = { viewModel.openEdit(item) })
+                }
             }
         }
     }
